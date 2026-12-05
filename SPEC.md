@@ -100,6 +100,46 @@ Permissions: Pull requests (read and write), Checks (read and write), Contents (
 Events: Pull request, Issue comment (for `/review`).
 Webhook URL: the Funnel URL of the plugin endpoint. Webhook secret and the App private key are stored as plugin secrets.
 
+## Repo access
+
+The App clones private target repos itself, using its Contents read permission. No personal credentials or deploy keys go on the bb server.
+
+How it authenticates:
+
+1. Sign a JWT with the App ID and the App's `.pem` private key.
+2. Exchange it at `POST /app/installations/{installation_id}/access_tokens` for an installation token, valid for one hour.
+3. Give git that token over HTTPS with the username `x-access-token`.
+
+Because the token expires, git gets it from a credential helper that mints a fresh one on each call. The token is never written into a remote URL or `.git/config`. The helper is [scripts/git-credential-github-app](scripts/git-credential-github-app); it needs `bash`, `openssl` and `curl`, and reads `GH_APP_ID`, `GH_APP_INSTALLATION_ID` and `GH_APP_KEY` (path to the `.pem`) from the environment. Its JWT signing was checked against a throwaway key; the token exchange has not been run against GitHub yet.
+
+The installation ID is the number at the end of the URL of the App's installation page in the org settings, or `GET /repos/{owner}/{repo}/installation` with the JWT.
+
+### Bootstrap on the reviewer server
+
+Prerequisites: `git`, `git-lfs`, `openssl`, `curl`, and the `.pem` stored outside any repo with mode 600 (for example `~/.config/viber-reviewer/app.pem`).
+
+```sh
+git clone https://github.com/atxlan/bb-pr-reviewer.git ~/src/bb-pr-reviewer
+
+export GH_APP_ID=<app id>
+export GH_APP_INSTALLATION_ID=<installation id>
+export GH_APP_KEY=~/.config/viber-reviewer/app.pem
+
+git clone \
+  -c credential.https://github.com.helper= \
+  -c credential.https://github.com.helper="$HOME/src/bb-pr-reviewer/scripts/git-credential-github-app" \
+  https://github.com/atxlan/viber-survivors.git ~/src/viber-survivors
+
+bb project create --name bb-pr-reviewer --root ~/src/bb-pr-reviewer
+bb project create --name viber-survivors --root ~/src/viber-survivors
+```
+
+The empty `helper=` line clears any other credential helper for github.com, so only the App's is used. `git clone -c` saves both settings in the clone's config, so later fetches use the helper too, as long as the three variables are set in the environment that runs git. The plugin sets them for its own git calls from its settings and secrets.
+
+### Git LFS
+
+viber-survivors tracks 254 files in LFS. The installation token works for LFS as well. Reviewer worktrees should skip LFS downloads (`GIT_LFS_SKIP_SMUDGE=1`) to keep checkouts fast, provided the engine-free tests need no LFS files; that has not been confirmed.
+
 ## Safety
 
 - The reviewer thread runs PR code (engine-free tests) on the bb host, so only PRs from branches in the repo are reviewed. Fork PRs are ignored.
@@ -112,9 +152,11 @@ Webhook URL: the Funnel URL of the plugin endpoint. Webhook secret and the App p
 1. Which environment signal identifies a Codex session for the `commit-msg` hook?
 2. Does `require_extra_approval_for_unattributed_changes` interfere with a bot-only approval?
 3. Does the Issue comment event need the Issues permission, or is Pull requests enough?
+4. Do the engine-free tests need any LFS files, or can reviewer worktrees skip LFS?
 
 ## Build order
 
+0. Bootstrap the reviewer server (see Repo access).
 1. Scaffold the bb plugin (see the `bb-plugin-authoring` skill on the server).
 2. Webhook endpoint with signature verification and event filtering.
 3. GitHub App auth (JWT to installation token) and the check-run lifecycle.
