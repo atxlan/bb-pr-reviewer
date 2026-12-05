@@ -11,11 +11,11 @@ Status: spec only. Nothing below is implemented yet.
 | Area | Decision |
 | --- | --- |
 | Host | The plugin runs on the dedicated bb server that sits next to the GitHub Actions runners. |
-| Identity | Org-owned GitHub App (working name `atxlan-reviewer`), so reviews and checks post as `atxlan-reviewer[bot]`, never as a person. |
+| Identity | Org-owned GitHub App named `viber-reviewer`, so reviews and checks post as `viber-reviewer[bot]`, never as a person. |
 | Ingress | GitHub webhooks reach the plugin through Tailscale Funnel. The plugin verifies the `X-Hub-Signature-256` HMAC on every delivery and rejects anything else. |
-| Authority | Required gate. Humans still click merge. |
+| Authority | Required gate. The bot's approval is enough on its own; no second human approval is needed. Humans still click merge. |
 | Override | None in the bot. Repo admins use GitHub's branch-protection bypass. |
-| Trigger | Immediately on push, in parallel with CI. |
+| Trigger | Immediately on push, in parallel with CI. A `/review` comment reruns it on demand. |
 | Depth | A bb thread in a worktree of the PR head. It reads the diff and surrounding code and may run the engine-free tests. It never runs Unity. |
 | Rubric | A scored rubric file in the target repo, read from the default branch. |
 | Pass rule | Hard blockers plus per-criterion minimum (see Verdict). |
@@ -34,9 +34,15 @@ Status: spec only. Nothing below is implemented yet.
 
 A result is only ever posted for the SHA it was computed on. If the head has moved, the result is dropped.
 
+### Re-run command
+
+The bot does not respond to replies on its findings. To have it reconsider, someone comments `/review` on the PR. That reruns the whole review on the current head, and the prompt includes the existing review threads so disputes are taken into account.
+
+Only the PR author and the users listed in the target repo's `CODEOWNERS` may trigger it. A `/review` from anyone else is ignored.
+
 ## Reviewer selection
 
-Authorship comes from the PR's commits, excluding merge commits. Each commit is classified by its `Co-Authored-By` trailers:
+Authorship is measured by commit count over the PR's commits, excluding merge commits. Each commit is classified by its `Co-Authored-By` trailers:
 
 - a trailer naming Claude (`noreply@anthropic.com`): Claude
 - a trailer naming Codex: Codex
@@ -44,11 +50,17 @@ Authorship comes from the PR's commits, excluding merge commits. Each commit is 
 
 | PR commits | Reviewer |
 | --- | --- |
-| Strict majority Claude | Codex, model Astra 6.2 |
-| Strict majority Codex | Claude Code, model Claude Opus 5.5 |
-| Anything else (human, tie, other agent) | Claude Code, model Claude Opus 5.5 |
+| Strict majority Claude | provider `codex`, model `gpt-6.2-astra` |
+| Strict majority Codex | provider `claude-code`, model `claude-opus-5-5` |
+| Anything else (human, tie, other agent) | provider `claude-code`, model `claude-opus-5-5` |
 
-Provider IDs, model IDs, and the trailer patterns are plugin settings, not constants.
+Provider IDs, model IDs, and the trailer patterns are plugin settings, not constants. The IDs above are what `bb provider models` reported on the original bb server; confirm them on the reviewer server.
+
+### Codex trailer
+
+Claude commits in viber-survivors already carry `Co-Authored-By: Claude ... <noreply@anthropic.com>`. No commit in its history carries a Codex trailer, so without a change Codex work would be classified as "other".
+
+The fix is a `commit-msg` hook in viber-survivors that appends a `Co-Authored-By: Codex` trailer when the commit is made inside a Codex session. How the hook detects a Codex session (which environment variable Codex sets) is not yet known and must be worked out during the build. Detection in the plugin stays purely trailer-based.
 
 ## Rubric
 
@@ -71,14 +83,21 @@ The review body shows the three scores, the verdict, the reviewer model, and the
 
 ## Gate
 
-Branch protection on the default branch requires the `bb-review` check, pinned to the App as its source. The PR review is the readable half; the check run is the enforceable half.
+The target repo's ruleset requires the `bb-review` check, pinned to the App as its source. The PR review is the readable half; the check run is the enforceable half. A required check is needed because any reviewer with write access can satisfy an approvals rule.
 
-A required check is used instead of "required approvals" for two reasons: any reviewer with write access can satisfy an approvals rule, and a GitHub App cannot be a code owner.
+State of the `main` ruleset in viber-survivors when this was written:
+
+- 1 approving review required, code-owner review not required. The bot's Approve satisfies this, which is the intended outcome.
+- `require_extra_approval_for_unattributed_changes` is on. Its effect on bot approvals has not been checked.
+- One user is a bypass actor. That is the only override path.
+- GitHub's Copilot code review rule is on.
+
+Changes at cutover: add `bb-review` as a required status check, and remove the Copilot code review rule so there is one reviewer voice.
 
 ## GitHub App
 
 Permissions: Pull requests (read and write), Checks (read and write), Contents (read), Metadata (read).
-Events: Pull request.
+Events: Pull request, Issue comment (for `/review`).
 Webhook URL: the Funnel URL of the plugin endpoint. Webhook secret and the App private key are stored as plugin secrets.
 
 ## Safety
@@ -90,12 +109,9 @@ Webhook URL: the Funnel URL of the plugin endpoint. Webhook secret and the App p
 
 ## Open questions
 
-1. Is "majority" by commit count (assumed here) or by lines changed?
-2. Final App name.
-3. Should the bot answer when someone disputes a finding in a review thread, or only re-evaluate on the next push (assumed here)?
-4. Does Codex leave an identifiable `Co-Authored-By` trailer? In viber-survivors, 21 of the last 30 commits carry a Claude trailer and none carry a Codex one.
-5. Is "Astra 6.2" the exact Codex model ID on the bb server?
-6. Current branch protection on `viber-survivors` `main` has not been read.
+1. Which environment signal identifies a Codex session for the `commit-msg` hook?
+2. Does `require_extra_approval_for_unattributed_changes` interfere with a bot-only approval?
+3. Does the Issue comment event need the Issues permission, or is Pull requests enough?
 
 ## Build order
 
@@ -105,5 +121,7 @@ Webhook URL: the Funnel URL of the plugin endpoint. Webhook secret and the App p
 4. Authorship classifier and reviewer selection, with unit tests.
 5. Thread spawn in a PR-head worktree, structured output schema, cancel-on-new-push.
 6. Review and inline-comment posting.
-7. Write `.github/review-rubric.md` in viber-survivors.
-8. Create the App, wire Funnel, run against a test PR, then make `bb-review` required.
+7. `/review` command with the author and code-owner check.
+8. In viber-survivors: write `.github/review-rubric.md` and add the Codex `commit-msg` hook.
+9. Create the App, wire Funnel, run against a test PR.
+10. Cutover: make `bb-review` required and remove the Copilot rule.
