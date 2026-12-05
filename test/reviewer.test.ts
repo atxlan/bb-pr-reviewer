@@ -1,0 +1,307 @@
+import Database from "better-sqlite3";
+import { beforeEach, describe, expect, it } from "vitest";
+import { compileTrailerPattern } from "../src/authorship.js";
+import type { GitRunner } from "../src/git.js";
+import { GitHubApiError, type PullRequest } from "../src/github.js";
+import {
+  ReviewService,
+  type GitHubClient,
+  type ResolvedSettings,
+  type ThreadGateway,
+} from "../src/reviewer.js";
+import { MIGRATIONS, ReviewStore } from "../src/store.js";
+import { submissionSchema } from "../src/verdict.js";
+
+const SHA1 = "1".repeat(40);
+const SHA2 = "2".repeat(40);
+const BASE = "b".repeat(40);
+const CLAUDE = "Work\n\nCo-Authored-By: Claude <noreply@anthropic.com>";
+
+const approve = submissionSchema.parse({
+  summary: "Good.",
+  scores: {
+    correctness: { score: 3, rationale: "ok" },
+    tests: { score: 2, rationale: "ok" },
+    quality: { score: 3, rationale: "ok" },
+  },
+  findings: [
+    { severity: "low", rule: "Style / naming", title: "Name", body: "Rename.", path: "a.cs", line: 2 },
+    { severity: "medium", rule: "Perf / alloc", title: "Alloc", body: "Allocates.", path: "a.cs", line: 99 },
+  ],
+});
+
+function setup() {
+  let now = 1_000_000;
+  const db = new Database(":memory:");
+  for (const statement of MIGRATIONS) db.exec(statement);
+  const store = new ReviewStore(db, () => now);
+
+  const state = {
+    pr: {
+      number: 7,
+      state: "open",
+      draft: false,
+      title: "Add thing",
+      body: "desc",
+      html_url: "https://example.test/pr/7",
+      user: { login: "author" },
+      head: { sha: SHA1, ref: "feature", repo: { full_name: "o/r" } },
+      base: { sha: BASE, ref: "main", repo: { full_name: "o/r", default_branch: "main" } },
+    } as PullRequest,
+    files: new Map<string, string>([
+      [".github/review-rubric.md", "RUBRIC"],
+      [".github/CODEOWNERS", "* @owner"],
+    ]),
+    commits: [CLAUDE, CLAUDE, "human"],
+    rejectInline: false,
+  };
+  const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
+  const reviews: Array<{ event: string; body: string; comments: unknown[]; commitId: string }> = [];
+  const github: GitHubClient = {
+    getPull: async () => structuredClone(state.pr),
+    listPullCommits: async () =>
+      state.commits.map((message, index) => ({ sha: `c${index}`, commit: { message }, parents: [{}] })),
+    listPullFiles: async () => [{ filename: "a.cs", status: "modified", patch: "@@ -1,2 +1,3 @@\n a\n+b\n c" }],
+    listReviewComments: async () => [],
+    getFileText: async (_repo, path) => state.files.get(path) ?? null,
+    createCheckRun: async (_repo, args) => {
+      checks.push({ id: checks.length + 1, sha: args.headSha, title: args.output.title });
+      return checks.length;
+    },
+    completeCheckRun: async (_repo, id, args) => {
+      const check = checks.find((candidate) => candidate.id === id)!;
+      check.conclusion = args.conclusion;
+      check.title = args.output.title;
+    },
+    createReview: async (_repo, _number, args) => {
+      if (state.rejectInline && args.comments.length > 0) {
+        throw new GitHubApiError(422, "POST", "/reviews", "Line could not be resolved");
+      }
+      reviews.push(args);
+      return { html_url: "https://example.test/review" };
+    },
+    installationToken: async () => "token",
+  };
+
+  const gitCalls: string[] = [];
+  const git: GitRunner = {
+    fetchCommits: async (_path, _token, shas) => void gitCalls.push(`fetch ${shas.join(",")}`),
+    addWorktree: async (_path, worktree) => void gitCalls.push(`add ${worktree}`),
+    removeWorktree: async (_path, worktree) => void gitCalls.push(`remove ${worktree}`),
+    mergeBase: async () => BASE,
+  };
+
+  const threadLog: string[] = [];
+  const spawned: Array<Parameters<ThreadGateway["spawn"]>[0]> = [];
+  const threadStatus = new Map<string, string>();
+  const threads: ThreadGateway = {
+    spawn: async (args) => {
+      spawned.push(args);
+      const id = `thr_${spawned.length}`;
+      threadStatus.set(id, "active");
+      return { id, status: "active" };
+    },
+    send: async (id, text) => void threadLog.push(`send ${id} ${text.slice(0, 20)}`),
+    get: async (id) => (threadStatus.has(id) ? { id, status: threadStatus.get(id)! } : null),
+    stop: async (id) => void threadLog.push(`stop ${id}`),
+    archive: async (id) => void threadLog.push(`archive ${id}`),
+  };
+
+  const settings: ResolvedSettings = {
+    repos: new Map([["o/r", "proj_1"]]),
+    reviewers: {
+      forClaude: { providerId: "codex", model: "gpt" },
+      forCodex: { providerId: "claude-code", model: "opus" },
+      fallback: { providerId: "claude-code", model: "opus" },
+    },
+    patterns: {
+      claude: compileTrailerPattern("noreply@anthropic\\.com", "Claude"),
+      codex: compileTrailerPattern("\\bcodex\\b", "Codex"),
+    },
+    rubricPath: ".github/review-rubric.md",
+    rulebookPath: ".github/copilot-instructions.md",
+    checkName: "bb-review",
+    timeoutMs: 45 * 60_000,
+    permissionMode: "auto",
+    archiveThreads: true,
+  };
+
+  const service = new ReviewService({
+    github: async () => github,
+    git,
+    store,
+    threads,
+    projectCheckout: async () => ({ path: "/repo", hostId: "host_1" }),
+    settings: async () => settings,
+    worktreeRoot: "/wt",
+    log: { info() {}, warn() {}, error() {} },
+    now: () => now,
+  });
+  return {
+    service,
+    store,
+    state,
+    checks,
+    reviews,
+    gitCalls,
+    threadLog,
+    spawned,
+    threadStatus,
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+
+describe("ReviewService", () => {
+  let t: ReturnType<typeof setup>;
+  beforeEach(() => {
+    t = setup();
+  });
+  const push = () => t.service.requestReview({ repo: "o/r", number: 7, trigger: "push" });
+
+  it("reviews a push, posts the review and passes the check", async () => {
+    const outcome = await push();
+    expect(outcome).toMatchObject({ status: "started", threadId: "thr_1" });
+    expect(t.checks).toEqual([{ id: 1, sha: SHA1, title: "Review in progress" }]);
+    // Claude wrote 2 of 3 commits, so Codex reviews.
+    expect(t.spawned[0]).toMatchObject({ providerId: "codex", model: "gpt", hostId: "host_1", projectId: "proj_1" });
+    expect(t.spawned[0]!.path).toBe(`/wt/o__r/pr-7-${SHA1.slice(0, 12)}-r1`);
+    expect(t.spawned[0]!.prompt).toContain("RUBRIC");
+    expect(t.gitCalls[0]).toBe(`fetch ${SHA1},${BASE}`);
+
+    expect(await t.service.submit("thr_1", approve)).toMatchObject({ ok: true });
+    expect(t.reviews).toHaveLength(1);
+    expect(t.reviews[0]).toMatchObject({ event: "APPROVE", commitId: SHA1 });
+    // The line inside the diff is inline; the one outside goes to the body.
+    expect(t.reviews[0]!.comments).toEqual([
+      expect.objectContaining({ path: "a.cs", line: 2, side: "RIGHT" }),
+    ]);
+    expect(t.reviews[0]!.body).toContain("Alloc");
+    expect(t.checks[0]).toMatchObject({ conclusion: "success", title: "Approved" });
+    expect(t.store.get(1)).toMatchObject({ status: "posted", cleaned: false });
+
+    await t.service.onThreadSettled("thr_1", "completed");
+    expect(t.threadLog).toEqual(["stop thr_1", "archive thr_1"]);
+    expect(t.gitCalls.at(-1)).toMatch(/^remove /);
+    expect(t.store.get(1)!.cleaned).toBe(true);
+  });
+
+  it("fails the check when the result requests changes", async () => {
+    await push();
+    const failing = submissionSchema.parse({
+      ...approve,
+      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
+    });
+    await t.service.submit("thr_1", failing);
+    expect(t.reviews[0]!.event).toBe("REQUEST_CHANGES");
+    expect(t.checks[0]!.conclusion).toBe("failure");
+  });
+
+  it("accepts a result only once and only from a review thread", async () => {
+    await push();
+    expect(await t.service.submit("thr_other", approve)).toMatchObject({ ok: false });
+    await t.service.submit("thr_1", approve);
+    expect(await t.service.submit("thr_1", approve)).toMatchObject({ ok: false });
+    expect(t.reviews).toHaveLength(1);
+  });
+
+  it("drops a result when the head moved", async () => {
+    await push();
+    t.state.pr.head.sha = SHA2;
+    await t.service.submit("thr_1", approve);
+    expect(t.reviews).toHaveLength(0);
+    expect(t.checks[0]!.conclusion).toBe("cancelled");
+    expect(t.store.get(1)!.status).toBe("dropped");
+  });
+
+  it("stops the older review when a new commit is pushed", async () => {
+    await push();
+    t.state.pr.head.sha = SHA2;
+    expect(await push()).toMatchObject({ status: "started", threadId: "thr_2" });
+    expect(t.store.get(1)!.status).toBe("superseded");
+    expect(t.checks[0]).toMatchObject({ sha: SHA1, conclusion: "cancelled" });
+    expect(t.threadLog).toContain("stop thr_1");
+    expect(await t.service.submit("thr_1", approve)).toMatchObject({ ok: false });
+  });
+
+  it("does not start a second review of the same commit", async () => {
+    const [first, second] = await Promise.all([push(), push()]);
+    expect(first.status).toBe("started");
+    expect(second).toMatchObject({ status: "skipped" });
+    expect(t.checks).toHaveLength(1);
+  });
+
+  it("skips drafts, forks, closed pull requests and unconfigured repositories", async () => {
+    t.state.pr.draft = true;
+    expect(await push()).toMatchObject({ status: "skipped", reason: expect.stringContaining("draft") });
+    t.state.pr.draft = false;
+    t.state.pr.head.repo = { full_name: "fork/r" };
+    expect(await push()).toMatchObject({ status: "skipped", reason: expect.stringContaining("fork") });
+    expect(await t.service.requestReview({ repo: "x/y", number: 1, trigger: "push" })).toMatchObject({
+      status: "skipped",
+    });
+    expect(t.checks).toHaveLength(0);
+  });
+
+  it("lets only the author and code owners run /review", async () => {
+    const command = (commenter: string) =>
+      t.service.requestReview({ repo: "o/r", number: 7, trigger: "command", commenter });
+    expect(await command("stranger")).toMatchObject({ status: "skipped" });
+    expect(t.checks).toHaveLength(0);
+    expect(await command("Owner")).toMatchObject({ status: "started" });
+  });
+
+  it("fails the check when the rubric is missing from the default branch", async () => {
+    t.state.files.delete(".github/review-rubric.md");
+    expect(await push()).toMatchObject({ status: "failed" });
+    expect(t.checks[0]!.conclusion).toBe("failure");
+    expect(t.spawned).toHaveLength(0);
+  });
+
+  it("moves findings into the body when GitHub rejects inline comments", async () => {
+    await push();
+    t.state.rejectInline = true;
+    await t.service.submit("thr_1", approve);
+    expect(t.reviews[0]!.comments).toEqual([]);
+    expect(t.reviews[0]!.body).toContain("Name");
+    expect(t.checks[0]!.conclusion).toBe("success");
+  });
+
+  it("asks once more, then fails, when the thread ends without a result", async () => {
+    await push();
+    await t.service.onThreadSettled("thr_1", "completed");
+    expect(t.threadLog[0]).toMatch(/^send thr_1/);
+    expect(t.store.get(1)!.status).toBe("running");
+    await t.service.onThreadSettled("thr_1", "completed");
+    expect(t.store.get(1)!.status).toBe("failed");
+    expect(t.checks[0]!.conclusion).toBe("failure");
+  });
+
+  it("fails the check when the thread fails", async () => {
+    await push();
+    await t.service.onThreadSettled("thr_1", "failed", "provider error");
+    expect(t.store.get(1)).toMatchObject({ status: "failed", cleaned: true });
+    expect(t.checks[0]!.conclusion).toBe("failure");
+  });
+
+  it("times out an unfinished review in the sweep", async () => {
+    await push();
+    t.advance(46 * 60_000);
+    await t.service.sweep();
+    expect(t.store.get(1)!.status).toBe("failed");
+    expect(t.checks[0]!.conclusion).toBe("timed_out");
+  });
+
+  it("recovers an idle thread the event handler missed", async () => {
+    await push();
+    t.threadStatus.set("thr_1", "idle");
+    t.advance(3 * 60_000);
+    await t.service.sweep();
+    expect(t.threadLog[0]).toMatch(/^send thr_1/);
+    t.threadStatus.delete("thr_1");
+    t.advance(3 * 60_000);
+    await t.service.sweep();
+    expect(t.store.get(1)!.status).toBe("failed");
+  });
+});

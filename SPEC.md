@@ -4,7 +4,7 @@ A bb plugin that reviews GitHub pull requests against a scored rubric and gates 
 
 First target repo: `atxlan/viber-survivors`. The plugin itself is repo-agnostic.
 
-Status: spec only. Nothing below is implemented yet.
+Status: build-order steps 0 to 7 are implemented in this repo. Steps 8 to 10 (the rubric and Codex hook in viber-survivors, the webhook wiring, and the ruleset cutover) are not done. Where the implementation differs from this text, the README is current.
 
 ## Decisions
 
@@ -110,7 +110,7 @@ How it authenticates:
 2. Exchange it at `POST /app/installations/{installation_id}/access_tokens` for an installation token, valid for one hour.
 3. Give git that token over HTTPS with the username `x-access-token`.
 
-Because the token expires, git gets it from a credential helper that mints a fresh one on each call. The token is never written into a remote URL or `.git/config`. The helper is [scripts/git-credential-github-app](scripts/git-credential-github-app); it needs `bash`, `openssl` and `curl`, and reads `GH_APP_ID`, `GH_APP_INSTALLATION_ID` and `GH_APP_KEY` (path to the `.pem`) from the environment. Its JWT signing was checked against a throwaway key; the token exchange has not been run against GitHub yet.
+Because the token expires, git gets it from a credential helper that mints a fresh one on each call. The token is never written into a remote URL or `.git/config`. The helper is [scripts/git-credential-github-app](scripts/git-credential-github-app); it needs `bash`, `openssl` and `curl`, and reads `GH_APP_ID`, `GH_APP_INSTALLATION_ID` and `GH_APP_KEY` (path to the `.pem`) from the environment. It has cloned viber-survivors on the reviewer server.
 
 The installation ID is the number at the end of the URL of the App's installation page in the org settings, or `GET /repos/{owner}/{repo}/installation` with the JWT.
 

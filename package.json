@@ -1,0 +1,43 @@
+{
+  "name": "bb-plugin-pr-reviewer",
+  "version": "0.1.0",
+  "description": "Reviews GitHub pull requests against a scored rubric with a bb thread and gates merging on the result.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "bb": {
+    "name": "PR Reviewer",
+    "description": "Reviews GitHub pull requests against a scored rubric with a bb thread and gates merging on the result.",
+    "branding": {
+      "icon": "GitPullRequest"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.216",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.0"
+  }
+}
