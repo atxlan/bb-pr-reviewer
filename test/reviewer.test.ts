@@ -134,6 +134,7 @@ function setup() {
     archiveThreads: true,
     humanReviewers: [],
     maxRounds: 2,
+    stopAtRoundLimit: false,
   };
 
   const service = new ReviewService({
@@ -383,6 +384,65 @@ describe("ReviewService", () => {
       await run(failing);
       expect(t.requestedReviewers).toEqual(["alice"]);
       expect(t.store.get(3)!.escalated).toBe(true);
+    });
+  });
+
+  describe("stopping at the round limit", () => {
+    const failing = submissionSchema.parse({
+      ...approve,
+      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
+    });
+    let round = 0;
+    const nextHead = () => {
+      round += 1;
+      t.state.pr.head.sha = String(round).repeat(40);
+    };
+    const run = async (submission: typeof approve) => {
+      nextHead();
+      const outcome = await push();
+      if (outcome.status === "started") await t.service.submit(outcome.threadId, submission);
+      return outcome;
+    };
+    beforeEach(() => {
+      round = 0;
+      t.settings.stopAtRoundLimit = true;
+    });
+
+    it("skips pushes after the limit and says so in the last review", async () => {
+      await run(failing);
+      expect(t.reviews[0]!.body).not.toContain("Automatic reviews stopped");
+      await run(failing);
+      expect(t.reviews[1]!.body).toContain("Automatic reviews stopped");
+
+      const outcome = await run(failing);
+      expect(outcome.status).toBe("skipped");
+      expect(t.reviews).toHaveLength(2);
+      expect(t.spawned).toHaveLength(2);
+    });
+
+    it("still runs a /review, and an approval resumes reviewing pushes", async () => {
+      await run(failing);
+      await run(failing);
+      nextHead();
+      const command = await t.service.requestReview({
+        repo: "o/r",
+        number: 7,
+        trigger: "command",
+        commenter: t.state.pr.user.login,
+      });
+      expect(command.status).toBe("started");
+      if (command.status === "started") await t.service.submit(command.threadId, approve);
+      expect(t.reviews[2]!.event).toBe("APPROVE");
+
+      expect((await run(failing)).status).toBe("started");
+    });
+
+    it("keeps reviewing when turned off", async () => {
+      t.settings.stopAtRoundLimit = false;
+      await run(failing);
+      await run(failing);
+      expect(t.reviews[1]!.body).not.toContain("Automatic reviews stopped");
+      expect((await run(failing)).status).toBe("started");
     });
   });
 });

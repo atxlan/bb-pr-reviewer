@@ -67,6 +67,7 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `timeoutMinutes` | Minutes before an unfinished review fails (5-240). |
 | `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |
 | `maxReviewRounds` | Reviews in a row that must request changes before `humanReviewers` are asked (1-20, default 3). An approval resets the count; humans are asked once per pull request. |
+| `stopAtRoundLimit` | Stop reviewing pushes once `maxReviewRounds` reviews in a row requested changes, so agents answering each review with another push do not loop. The last review says so. `/review` still runs; an approval resumes push reviews. Default off. |
 | `permissionMode` | Permission mode of reviewer threads. |
 | `archiveThreads` | Archive reviewer threads when they finish. |
 

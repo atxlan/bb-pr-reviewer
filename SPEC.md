@@ -85,6 +85,8 @@ The review body shows the three scores, the verdict, the reviewer model, and the
 
 When `maxReviewRounds` reviews in a row (default 3) have requested changes on a pull request, the plugin requests a review from each user in the `humanReviewers` setting and says so in that review's body. An approval resets the count. It happens once per pull request, the PR author is skipped (GitHub does not allow self-review requests), and the bot keeps reviewing later pushes so the check can still pass. Reviews that error or time out are not rounds. An empty `humanReviewers` turns this off.
 
+With `stopAtRoundLimit` on (default off), the bot stops reviewing pushes at that same limit, because agents that answer every review with another push can loop indefinitely. The review that reaches the limit says so. No check run is created for later commits, so the required check stays pending until someone comments `/review`; an approval from that review resets the count and push reviews resume.
+
 ## Gate
 
 The target repo's ruleset requires the `bb-review` check, pinned to the App as its source. The PR review is the readable half; the check run is the enforceable half. A required check is needed because any reviewer with write access can satisfy an approvals rule.

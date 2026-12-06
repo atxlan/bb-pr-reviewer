@@ -148,9 +148,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
     maxReviewRounds: {
       type: "number",
-      label: "Reviews in a row requesting changes before humans are asked",
+      label: "Reviews in a row requesting changes before humans are asked (and reviews stop, if enabled)",
       experimental_schema: z.number().int().min(1).max(20),
       default: 3,
+    },
+    stopAtRoundLimit: {
+      type: "boolean",
+      label: "Stop reviewing pushes once the round limit is reached (comment /review to run one)",
+      default: false,
     },
     permissionMode: {
       type: "select",
@@ -186,6 +191,7 @@ export default async function plugin(bb: BbPluginApi) {
       archiveThreads: s.archiveThreads,
       humanReviewers: parseLogins(s.humanReviewers),
       maxRounds: s.maxReviewRounds,
+      stopAtRoundLimit: s.stopAtRoundLimit,
     };
   }
 

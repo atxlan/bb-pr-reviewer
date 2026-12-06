@@ -48,6 +48,8 @@ export interface ResolvedSettings {
   humanReviewers: string[];
   /** Reviews in a row that must request changes before humans are asked. */
   maxRounds: number;
+  /** Stop reviewing pushes once `maxRounds` reviews in a row requested changes. */
+  stopAtRoundLimit: boolean;
 }
 
 /** Parse a comma- or whitespace-separated list of GitHub logins; throws on an invalid one. */
@@ -212,6 +214,18 @@ export class ReviewService {
           reason: `${commenter || "commenter"} is neither the author nor a code owner`,
         };
       }
+    }
+
+    // Agents answering each review with another push can loop forever; humans take over.
+    if (
+      args.trigger === "push" &&
+      settings.stopAtRoundLimit &&
+      deps.store.consecutiveChangeRequests({ repo, pr: pr.number }) >= settings.maxRounds
+    ) {
+      return {
+        status: "skipped",
+        reason: `${settings.maxRounds} reviews in a row requested changes; comment \`/review\` to run another`,
+      };
     }
 
     const sha = pr.head.sha;
@@ -411,6 +425,12 @@ export class ReviewService {
         verdict.verdict === "request_changes"
           ? await this.escalate(review, pr, github)
           : undefined;
+      const settings = await deps.settings();
+      // This review is not posted yet, so it is the one on top of the count.
+      const stopped =
+        verdict.verdict === "request_changes" &&
+        settings.stopAtRoundLimit &&
+        deps.store.consecutiveChangeRequests({ repo: review.repo, pr: review.pr }) + 1 >= settings.maxRounds;
       const bodyFor = (generalFindings: readonly Finding[], inlineCount: number) =>
         renderReviewBody({
           submission,
@@ -421,6 +441,7 @@ export class ReviewService {
           generalFindings,
           inlineCount,
           ...(escalation === undefined ? {} : { escalation }),
+          ...(stopped ? { stoppedAfter: settings.maxRounds } : {}),
         });
       const event = verdict.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES";
       let body = bodyFor(general, inline.length);

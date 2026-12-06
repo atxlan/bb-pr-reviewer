@@ -169,6 +169,8 @@ export interface ReviewBodyInput {
   inlineCount: number;
   /** Set when the round limit was reached and human reviewers were asked. */
   escalation?: Escalation;
+  /** Set when pushes are no longer reviewed because this many reviews in a row requested changes. */
+  stoppedAfter?: number;
 }
 
 export function verdictHeadline(verdict: VerdictResult): string {
@@ -183,6 +185,13 @@ export function renderReviewBody(input: ReviewBodyInput): string {
   lines.push(`## bb review: ${verdictHeadline(verdict)}`, "");
   lines.push(sanitizeBlock(submission.summary), "");
   if (input.escalation !== undefined) lines.push(`> ${renderEscalation(input.escalation)}`, "");
+  if (input.stoppedAfter !== undefined) {
+    lines.push(
+      `> **Automatic reviews stopped.** ${input.stoppedAfter} reviews in a row requested changes, ` +
+        "so new pushes are not reviewed. Comment `/review` to run another review.",
+      "",
+    );
+  }
   lines.push("| Criterion | Score | Rationale |", "| --- | --- | --- |");
   for (const criterion of CRITERIA) {
     const { score, rationale } = submission.scores[criterion.key];
