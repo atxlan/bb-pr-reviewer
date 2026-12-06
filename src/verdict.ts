@@ -134,6 +134,30 @@ export function renderFinding(finding: Finding): string {
   return `**[${finding.severity}]**${rule} **${sanitizeInline(finding.title)}**\n\n${sanitizeBlock(finding.body)}`;
 }
 
+export interface Escalation {
+  /** Reviews in a row that requested changes, this one included. */
+  rounds: number;
+  /** Logins GitHub accepted as requested reviewers. */
+  requested: readonly string[];
+  /** Logins GitHub refused (not a collaborator, for example). */
+  failed: readonly string[];
+}
+
+/** Plugin-written, so it may name users; backticks keep it from pinging them twice. */
+export function renderEscalation(escalation: Escalation): string {
+  const names = (logins: readonly string[]) => logins.map((login) => `\`${login}\``).join(", ");
+  const parts = [
+    `**Human review needed.** ${escalation.rounds} reviews in a row requested changes, which is the round limit.`,
+  ];
+  if (escalation.requested.length > 0) {
+    parts.push(`Requested a review from ${names(escalation.requested)}.`);
+  }
+  if (escalation.failed.length > 0) {
+    parts.push(`Could not request a review from ${names(escalation.failed)}.`);
+  }
+  return parts.join(" ");
+}
+
 export interface ReviewBodyInput {
   submission: Submission;
   verdict: VerdictResult;
@@ -143,6 +167,8 @@ export interface ReviewBodyInput {
   /** Findings that could not be anchored to a diff line. */
   generalFindings: readonly Finding[];
   inlineCount: number;
+  /** Set when the round limit was reached and human reviewers were asked. */
+  escalation?: Escalation;
 }
 
 export function verdictHeadline(verdict: VerdictResult): string {
@@ -156,6 +182,7 @@ export function renderReviewBody(input: ReviewBodyInput): string {
   const lines: string[] = [];
   lines.push(`## bb review: ${verdictHeadline(verdict)}`, "");
   lines.push(sanitizeBlock(submission.summary), "");
+  if (input.escalation !== undefined) lines.push(`> ${renderEscalation(input.escalation)}`, "");
   lines.push("| Criterion | Score | Rationale |", "| --- | --- | --- |");
   for (const criterion of CRITERIA) {
     const { score, rationale } = submission.scores[criterion.key];

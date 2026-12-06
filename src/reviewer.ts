@@ -28,6 +28,7 @@ import {
   renderReviewBody,
   sortFindings,
   verdictHeadline,
+  type Escalation,
   type Finding,
   type Submission,
 } from "./verdict.js";
@@ -43,6 +44,27 @@ export interface ResolvedSettings {
   timeoutMs: number;
   permissionMode: "accept-edits" | "auto" | "full";
   archiveThreads: boolean;
+  /** GitHub logins asked to review once the round limit is reached. Empty turns it off. */
+  humanReviewers: string[];
+  /** Reviews in a row that must request changes before humans are asked. */
+  maxRounds: number;
+}
+
+/** Parse a comma- or whitespace-separated list of GitHub logins; throws on an invalid one. */
+export function parseLogins(value: string): string[] {
+  const seen = new Set<string>();
+  const logins: string[] = [];
+  for (const raw of value.split(/[\s,]+/)) {
+    const login = raw.replace(/^@/, "");
+    if (login === "") continue;
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) {
+      throw new Error(`\`${raw}\` is not a GitHub username`);
+    }
+    if (seen.has(login.toLowerCase())) continue;
+    seen.add(login.toLowerCase());
+    logins.push(login);
+  }
+  return logins;
 }
 
 export type GitHubClient = Pick<
@@ -55,6 +77,7 @@ export type GitHubClient = Pick<
   | "createCheckRun"
   | "completeCheckRun"
   | "createReview"
+  | "requestReviewer"
   | "installationToken"
 >;
 
@@ -384,6 +407,10 @@ export class ReviewService {
           body: renderFinding(finding),
         });
       }
+      const escalation =
+        verdict.verdict === "request_changes"
+          ? await this.escalate(review, pr, github)
+          : undefined;
       const bodyFor = (generalFindings: readonly Finding[], inlineCount: number) =>
         renderReviewBody({
           submission,
@@ -393,6 +420,7 @@ export class ReviewService {
           headSha: review.sha,
           generalFindings,
           inlineCount,
+          ...(escalation === undefined ? {} : { escalation }),
         });
       const event = verdict.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES";
       let body = bodyFor(general, inline.length);
@@ -427,11 +455,51 @@ export class ReviewService {
         },
         true,
       );
-      deps.store.transition(review.id, "submitted", "posted", { detail: verdict.verdict });
+      deps.store.transition(review.id, "submitted", "posted", {
+        detail: verdict.verdict,
+        // Only a request GitHub accepted counts, so a failed one is retried next round.
+        ...(escalation !== undefined && escalation.requested.length > 0 ? { escalated: true } : {}),
+      });
       deps.log.info(`review ${review.id}: posted ${verdict.verdict}`);
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);
     }
+  }
+
+  /**
+   * Ask the configured humans to review when this change request reaches the
+   * round limit. Happens once per pull request; returns undefined otherwise.
+   */
+  private async escalate(
+    review: ReviewRecord,
+    pr: PullRequest,
+    github: GitHubClient,
+  ): Promise<Escalation | undefined> {
+    const { deps } = this;
+    const settings = await deps.settings();
+    if (settings.humanReviewers.length === 0) return undefined;
+    const key = { repo: review.repo, pr: review.pr };
+    // This review is not posted yet, so it is the one on top of the count.
+    const rounds = deps.store.consecutiveChangeRequests(key) + 1;
+    if (rounds < settings.maxRounds || deps.store.escalated(key)) return undefined;
+
+    // GitHub refuses to request a review from the pull request's author.
+    const author = pr.user.login.toLowerCase();
+    const requested: string[] = [];
+    const failed: string[] = [];
+    for (const login of settings.humanReviewers) {
+      if (login.toLowerCase() === author) continue;
+      try {
+        await github.requestReviewer(review.repo, review.pr, login);
+        requested.push(login);
+      } catch (error) {
+        failed.push(login);
+        deps.log.warn(`review ${review.id}: could not request a review from ${login}: ${errorMessage(error)}`);
+      }
+    }
+    if (requested.length === 0 && failed.length === 0) return undefined;
+    deps.log.info(`review ${review.id}: round limit reached; requested ${requested.join(", ") || "nobody"}`);
+    return { rounds, requested, failed };
   }
 
   private async completeCheck(

@@ -54,7 +54,9 @@ function setup() {
     ]),
     commits: [CLAUDE, CLAUDE, "human"],
     rejectInline: false,
+    notCollaborators: [] as string[],
   };
+  const requestedReviewers: string[] = [];
   const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
   const reviews: Array<{ event: string; body: string; comments: unknown[]; commitId: string }> = [];
   const github: GitHubClient = {
@@ -79,6 +81,12 @@ function setup() {
       }
       reviews.push(args);
       return { html_url: "https://example.test/review" };
+    },
+    requestReviewer: async (_repo, _number, login) => {
+      if (state.notCollaborators.includes(login)) {
+        throw new GitHubApiError(422, "POST", "/requested_reviewers", "not a collaborator");
+      }
+      requestedReviewers.push(login);
     },
     installationToken: async () => "token",
   };
@@ -124,6 +132,8 @@ function setup() {
     timeoutMs: 45 * 60_000,
     permissionMode: "auto",
     archiveThreads: true,
+    humanReviewers: [],
+    maxRounds: 2,
   };
 
   const service = new ReviewService({
@@ -141,6 +151,8 @@ function setup() {
     service,
     store,
     state,
+    settings,
+    requestedReviewers,
     checks,
     reviews,
     gitCalls,
@@ -303,5 +315,74 @@ describe("ReviewService", () => {
     t.advance(3 * 60_000);
     await t.service.sweep();
     expect(t.store.get(1)!.status).toBe("failed");
+  });
+
+  describe("human reviewers at the round limit", () => {
+    const failing = submissionSchema.parse({
+      ...approve,
+      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
+    });
+    let round = 0;
+    const run = async (submission: typeof approve) => {
+      round += 1;
+      t.state.pr.head.sha = String(round).repeat(40);
+      await push();
+      await t.service.submit(`thr_${round}`, submission);
+    };
+    beforeEach(() => {
+      round = 0;
+      t.settings.humanReviewers = ["alice", "Author", "bob"];
+    });
+
+    it("requests them once, when the last round also requests changes", async () => {
+      await run(failing);
+      expect(t.requestedReviewers).toEqual([]);
+      expect(t.reviews[0]!.body).not.toContain("Human review needed");
+
+      await run(failing);
+      // The author cannot review their own pull request.
+      expect(t.requestedReviewers).toEqual(["alice", "bob"]);
+      expect(t.reviews[1]!.body).toContain("Human review needed");
+      expect(t.reviews[1]!.body).toContain("Requested a review from `alice`, `bob`.");
+      expect(t.store.get(2)!.escalated).toBe(true);
+
+      await run(failing);
+      expect(t.requestedReviewers).toEqual(["alice", "bob"]);
+      expect(t.reviews[2]!.body).not.toContain("Human review needed");
+      // The bot keeps reviewing, so a later approval still passes the check.
+      await run(approve);
+      expect(t.checks[3]!.conclusion).toBe("success");
+    });
+
+    it("restarts the count after an approval", async () => {
+      await run(failing);
+      await run(approve);
+      await run(failing);
+      expect(t.requestedReviewers).toEqual([]);
+      await run(failing);
+      expect(t.requestedReviewers).toEqual(["alice", "bob"]);
+    });
+
+    it("does nothing when no reviewers are configured", async () => {
+      t.settings.humanReviewers = [];
+      await run(failing);
+      await run(failing);
+      expect(t.requestedReviewers).toEqual([]);
+      expect(t.reviews[1]!.body).not.toContain("Human review needed");
+    });
+
+    it("reports a refused request and tries again next round if nobody was asked", async () => {
+      t.state.notCollaborators = ["alice", "bob"];
+      await run(failing);
+      await run(failing);
+      expect(t.reviews[1]!.event).toBe("REQUEST_CHANGES");
+      expect(t.reviews[1]!.body).toContain("Could not request a review from `alice`, `bob`.");
+      expect(t.store.get(2)!.escalated).toBe(false);
+
+      t.state.notCollaborators = ["bob"];
+      await run(failing);
+      expect(t.requestedReviewers).toEqual(["alice"]);
+      expect(t.store.get(3)!.escalated).toBe(true);
+    });
   });
 });

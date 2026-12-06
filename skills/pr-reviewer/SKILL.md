@@ -65,6 +65,8 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `rubricPath`, `rulebookPath` | Paths in the target repository. An empty `rulebookPath` means no rulebook. |
 | `checkName` | Check run name; the target repository's ruleset must require the same name. |
 | `timeoutMinutes` | Minutes before an unfinished review fails (5-240). |
+| `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |
+| `maxReviewRounds` | Reviews in a row that must request changes before `humanReviewers` are asked (1-20, default 3). An approval resets the count; humans are asked once per pull request. |
 | `permissionMode` | Permission mode of reviewer threads. |
 | `archiveThreads` | Archive reviewer threads when they finish. |
 

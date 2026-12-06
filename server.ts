@@ -16,6 +16,7 @@ import { realGit } from "./src/git.js";
 import { GitHubApp, parsePrivateKey, splitRepo } from "./src/github.js";
 import { SUBMIT_TOOL } from "./src/prompt.js";
 import {
+  parseLogins,
   ReviewService,
   type ResolvedSettings,
   type SettledOutcome,
@@ -137,6 +138,20 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: z.number().int().min(5).max(240),
       default: 45,
     },
+    humanReviewers: {
+      type: "string",
+      label: "GitHub usernames to request a review from at the round limit (comma-separated; empty for none)",
+      experimental_schema: z
+        .string()
+        .refine((value) => isValid(() => parseLogins(value)), "Must be a comma-separated list of GitHub usernames"),
+      default: "",
+    },
+    maxReviewRounds: {
+      type: "number",
+      label: "Reviews in a row requesting changes before humans are asked",
+      experimental_schema: z.number().int().min(1).max(20),
+      default: 3,
+    },
     permissionMode: {
       type: "select",
       label: "Permission mode for reviewer threads",
@@ -169,6 +184,8 @@ export default async function plugin(bb: BbPluginApi) {
       timeoutMs: s.timeoutMinutes * 60_000,
       permissionMode: s.permissionMode as ResolvedSettings["permissionMode"],
       archiveThreads: s.archiveThreads,
+      humanReviewers: parseLogins(s.humanReviewers),
+      maxRounds: s.maxReviewRounds,
     };
   }
 

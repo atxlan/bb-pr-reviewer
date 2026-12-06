@@ -30,6 +30,8 @@ export interface ReviewRecord {
   authorship: string | null;
   nudged: boolean;
   cleaned: boolean;
+  /** Human reviewers were requested when this review was posted. */
+  escalated: boolean;
   detail: string | null;
   createdAt: number;
   updatedAt: number;
@@ -64,6 +66,7 @@ export const MIGRATIONS = [
     id TEXT PRIMARY KEY,
     received_at INTEGER NOT NULL
   )`,
+  `ALTER TABLE reviews ADD COLUMN escalated INTEGER NOT NULL DEFAULT 0`,
 ];
 
 interface Row {
@@ -83,6 +86,7 @@ interface Row {
   authorship: string | null;
   nudged: number;
   cleaned: number;
+  escalated: number;
   detail: string | null;
   created_at: number;
   updated_at: number;
@@ -99,6 +103,7 @@ const COLUMNS: Record<string, string> = {
   authorship: "authorship",
   nudged: "nudged",
   cleaned: "cleaned",
+  escalated: "escalated",
   detail: "detail",
   result: "result",
 };
@@ -116,6 +121,7 @@ export type ReviewPatch = Partial<
     | "authorship"
     | "nudged"
     | "cleaned"
+    | "escalated"
     | "detail"
   >
 > & { result?: string };
@@ -138,6 +144,7 @@ function toRecord(row: Row): ReviewRecord {
     authorship: row.authorship,
     nudged: row.nudged === 1,
     cleaned: row.cleaned === 1,
+    escalated: row.escalated === 1,
     detail: row.detail,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -214,6 +221,29 @@ export class ReviewStore {
       .prepare(`SELECT * FROM reviews ORDER BY id DESC LIMIT ?`)
       .all(limit) as Row[];
     return rows.map(toRecord);
+  }
+
+  /**
+   * How many posted reviews in a row, newest first, requested changes on a
+   * pull request. An approval resets the count.
+   */
+  consecutiveChangeRequests(filter: { repo: string; pr: number }): number {
+    const rows = this.db
+      .prepare(
+        `SELECT detail FROM reviews WHERE status = 'posted' AND repo = ? AND pr = ? ORDER BY id DESC`,
+      )
+      .all(filter.repo, filter.pr) as Array<{ detail: string | null }>;
+    const firstOther = rows.findIndex((row) => row.detail !== "request_changes");
+    return firstOther === -1 ? rows.length : firstOther;
+  }
+
+  /** Whether human reviewers were already requested on a pull request. */
+  escalated(filter: { repo: string; pr: number }): boolean {
+    return (
+      this.db
+        .prepare(`SELECT 1 FROM reviews WHERE escalated = 1 AND repo = ? AND pr = ? LIMIT 1`)
+        .get(filter.repo, filter.pr) !== undefined
+    );
   }
 
   update(id: number, patch: ReviewPatch): ReviewRecord {

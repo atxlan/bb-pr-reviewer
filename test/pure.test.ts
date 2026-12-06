@@ -1,3 +1,4 @@
+import { parseLogins } from "../src/reviewer.js";
 import { createHmac, generateKeyPairSync, createVerify } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { mayTriggerReview, parseCodeownersUsers } from "../src/codeowners.js";
@@ -258,5 +259,17 @@ describe("prompt", () => {
     expect(prompt).toContain("reply by bob on a.cs:3");
     expect(prompt).not.toContain("## Rulebook");
     expect(prompt).toContain("submit_pr_review");
+  });
+});
+
+describe("human reviewer list", () => {
+  it("parses commas, whitespace and leading @, and drops duplicates", () => {
+    expect(parseLogins(" @alice, bob\nAlice ,, carol-d ")).toEqual(["alice", "bob", "carol-d"]);
+    expect(parseLogins("")).toEqual([]);
+  });
+
+  it("rejects anything that is not a username", () => {
+    expect(() => parseLogins("org/team")).toThrow();
+    expect(() => parseLogins("-dash")).toThrow();
   });
 });

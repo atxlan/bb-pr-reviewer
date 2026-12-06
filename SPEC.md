@@ -81,6 +81,10 @@ Individual findings cite the target repo's existing rulebook (`.github/copilot-i
 
 The review body shows the three scores, the verdict, the reviewer model, and the authorship split that selected it.
 
+## Human escalation
+
+When `maxReviewRounds` reviews in a row (default 3) have requested changes on a pull request, the plugin requests a review from each user in the `humanReviewers` setting and says so in that review's body. An approval resets the count. It happens once per pull request, the PR author is skipped (GitHub does not allow self-review requests), and the bot keeps reviewing later pushes so the check can still pass. Reviews that error or time out are not rounds. An empty `humanReviewers` turns this off.
+
 ## Gate
 
 The target repo's ruleset requires the `bb-review` check, pinned to the App as its source. The PR review is the readable half; the check run is the enforceable half. A required check is needed because any reviewer with write access can satisfy an approvals rule.
