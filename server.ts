@@ -14,7 +14,7 @@ import { z } from "zod";
 import { compileTrailerPattern } from "./src/authorship.js";
 import { realGit } from "./src/git.js";
 import { GitHubApp, parsePrivateKey, splitRepo } from "./src/github.js";
-import { SUBMIT_TOOL } from "./src/prompt.js";
+import { DEFAULT_THREAD_BUDGETS, SUBMIT_TOOL } from "./src/prompt.js";
 import {
   parseLogins,
   ReviewService,
@@ -131,6 +131,24 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Rulebook path in the target repo (read from the default branch; empty for none)",
       default: ".github/copilot-instructions.md",
     },
+    threadIndexChars: {
+      type: "number",
+      label: "Prompt characters for the one-line index of existing review threads",
+      experimental_schema: z.number().int().min(1_000).max(200_000),
+      default: DEFAULT_THREAD_BUDGETS.indexChars,
+    },
+    threadBodyChars: {
+      type: "number",
+      label: "Prompt characters for the full text of existing review threads",
+      experimental_schema: z.number().int().min(0).max(200_000),
+      default: DEFAULT_THREAD_BUDGETS.bodyChars,
+    },
+    threadCommentChars: {
+      type: "number",
+      label: "Prompt characters for any one review comment in that full text",
+      experimental_schema: z.number().int().min(100).max(50_000),
+      default: DEFAULT_THREAD_BUDGETS.commentChars,
+    },
     checkName: { type: "string", label: "Check run name", default: "bb-review" },
     timeoutMinutes: {
       type: "number",
@@ -185,6 +203,11 @@ export default async function plugin(bb: BbPluginApi) {
       },
       rubricPath: s.rubricPath.trim(),
       rulebookPath: s.rulebookPath.trim(),
+      threadBudgets: {
+        indexChars: s.threadIndexChars,
+        bodyChars: s.threadBodyChars,
+        commentChars: s.threadCommentChars,
+      },
       checkName: s.checkName.trim() || "bb-review",
       timeoutMs: s.timeoutMinutes * 60_000,
       permissionMode: s.permissionMode as ResolvedSettings["permissionMode"],

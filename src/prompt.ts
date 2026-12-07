@@ -5,13 +5,38 @@ import { CRITERIA, MAX_FINDINGS, MIN_PASSING_SCORE } from "./verdict.js";
 
 export const SUBMIT_TOOL = "submit_pr_review";
 
-export interface PromptComment {
+export interface PromptThreadComment {
   author: string;
+  body: string;
+}
+
+/** A review thread as the prompt sees it. */
+export interface PromptThread {
   path: string;
   line: number | null;
-  body: string;
-  isReply: boolean;
+  resolved: boolean;
+  outdated: boolean;
+  /** The root comment was written by this reviewer bot. */
+  rootByBot: boolean;
+  /** The root comment first, then its replies, oldest first. */
+  comments: readonly PromptThreadComment[];
 }
+
+/** Character budgets for the existing review threads. */
+export interface ThreadBudgets {
+  /** The one-line-per-thread index. */
+  indexChars: number;
+  /** Full thread text, filled after the index. */
+  bodyChars: number;
+  /** Any one comment in the full text. */
+  commentChars: number;
+}
+
+export const DEFAULT_THREAD_BUDGETS: ThreadBudgets = {
+  indexChars: 12_000,
+  bodyChars: 20_000,
+  commentChars: 1_500,
+};
 
 export interface PromptInput {
   repo: string;
@@ -28,15 +53,16 @@ export interface PromptInput {
   rubricPath: string;
   rulebook: string | null;
   rulebookPath: string;
-  comments: readonly PromptComment[];
+  /** Oldest first. */
+  threads: readonly PromptThread[];
+  budgets?: ThreadBudgets;
   /** Random fence id; injectable for tests. */
   nonce?: string;
 }
 
 const MAX_DOC_CHARS = 60_000;
 const MAX_BODY_CHARS = 8_000;
-const MAX_COMMENT_CHARS = 1_500;
-const MAX_COMMENTS_CHARS = 20_000;
+const MAX_INDEX_TITLE_CHARS = 140;
 
 function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n[truncated]`;
@@ -47,18 +73,109 @@ function fence(tag: string, nonce: string, content: string): string {
   return `<${tag}-${nonce}>\n${content.replaceAll(nonce, "")}\n</${tag}-${nonce}>`;
 }
 
-function renderComments(comments: readonly PromptComment[]): string {
+function location(thread: PromptThread): string {
+  return `${thread.path}${thread.line === null ? "" : `:${thread.line}`}`;
+}
+
+function stateOf(thread: PromptThread): string {
+  return `${thread.resolved ? "resolved" : "open"}${thread.outdated ? ", outdated" : ""}`;
+}
+
+function firstLine(text: string): string {
+  const line = text.split("\n").find((candidate) => candidate.trim() !== "")?.trim() ?? "(empty)";
+  return line.length <= MAX_INDEX_TITLE_CHARS ? line : `${line.slice(0, MAX_INDEX_TITLE_CHARS)}…`;
+}
+
+function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** Thread numbers are 1-based positions in the oldest-first list, shared by the index and the full text. */
+function threadLabel(index: number): string {
+  return `T${index + 1}`;
+}
+
+/**
+ * One line per thread. When the lines exceed the budget, the oldest resolved
+ * threads are dropped first, then the oldest open ones, and a note counts them.
+ */
+export function renderThreadIndex(threads: readonly PromptThread[], maxChars: number): string {
+  const lines = threads.map((thread, index) => {
+    const replies = thread.comments.length - 1;
+    const by = thread.rootByBot ? "this bot" : (thread.comments[0]?.author ?? "unknown");
+    return `${threadLabel(index)} [${stateOf(thread)}] ${location(thread)} (by ${by}, ${plural(replies, "reply", "replies")}): ${firstLine(thread.comments[0]?.body ?? "")}`;
+  });
+  const dropOrder = [
+    ...threads.flatMap((thread, index) => (thread.resolved ? [index] : [])),
+    ...threads.flatMap((thread, index) => (thread.resolved ? [] : [index])),
+  ];
+  const dropped = new Set<number>();
+  const noteFor = () => {
+    const resolved = [...dropped].filter((index) => threads[index]!.resolved).length;
+    const open = dropped.size - resolved;
+    const kinds = [resolved > 0 ? `${resolved} resolved` : "", open > 0 ? `${open} open` : ""]
+      .filter(Boolean)
+      .join(" and ");
+    return `[${kinds} of the oldest threads omitted from this index]`;
+  };
+  let total = lines.reduce((sum, line) => sum + line.length + 1, 0);
+  for (const index of dropOrder) {
+    if (total + (dropped.size > 0 ? noteFor().length + 1 : 0) <= maxChars) break;
+    dropped.add(index);
+    total -= lines[index]!.length + 1;
+  }
+  const kept = lines.filter((_, index) => !dropped.has(index));
+  return [...(dropped.size > 0 ? [noteFor()] : []), ...kept].join("\n");
+}
+
+function renderComment(comment: PromptThreadComment, role: string, maxChars: number): string {
+  return `${role} by ${comment.author}:\n${clip(comment.body, maxChars)}`;
+}
+
+/**
+ * Full thread text in priority order: open threads before resolved ones,
+ * newest first. Each thread keeps its root comment and then as many replies
+ * as fit, latest first, shown in their original order.
+ */
+export function renderThreadBodies(
+  threads: readonly PromptThread[],
+  budgets: Pick<ThreadBudgets, "bodyChars" | "commentChars">,
+): string {
+  const order = threads
+    .map((thread, index) => ({ thread, index }))
+    .sort((a, b) => Number(a.thread.resolved) - Number(b.thread.resolved) || b.index - a.index);
   const parts: string[] = [];
   let used = 0;
-  for (const comment of comments) {
-    const where = `${comment.path}${comment.line === null ? "" : `:${comment.line}`}`;
-    const entry = `${comment.isReply ? "  reply by" : "comment by"} ${comment.author} on ${where}:\n${clip(comment.body, MAX_COMMENT_CHARS)}`;
-    if (used + entry.length > MAX_COMMENTS_CHARS) {
-      parts.push("[more comments omitted]");
-      break;
+  let skipped = 0;
+  for (const { thread, index } of order) {
+    const [root, ...replies] = thread.comments;
+    if (root === undefined) continue;
+    const by = thread.rootByBot ? "this bot (your own earlier finding)" : root.author;
+    const header = `--- ${threadLabel(index)} · ${location(thread)} · ${stateOf(thread)} · started by ${by}`;
+    const rootText = renderComment(root, "comment", budgets.commentChars);
+    let size = header.length + 2 + rootText.length;
+    if (used + size + 2 > budgets.bodyChars) {
+      skipped += 1;
+      continue;
     }
+    const kept: string[] = [];
+    let firstKept = replies.length;
+    for (let reply = replies.length - 1; reply >= 0; reply -= 1) {
+      const text = renderComment(replies[reply]!, "  reply", budgets.commentChars);
+      const omittedNote = reply > 0 ? 40 : 0;
+      if (used + size + 2 + text.length + 2 + omittedNote > budgets.bodyChars) break;
+      kept.unshift(text);
+      size += text.length + 2;
+      firstKept = reply;
+    }
+    const omitted =
+      firstKept > 0 ? [`  [${plural(firstKept, "earlier reply", "earlier replies")} omitted]`] : [];
+    const entry = [header, rootText, ...omitted, ...kept].join("\n\n");
     parts.push(entry);
-    used += entry.length;
+    used += entry.length + 2;
+  }
+  if (skipped > 0) {
+    parts.push(`[${plural(skipped, "more thread")} not shown in full; see the index]`);
   }
   return parts.join("\n\n");
 }
@@ -144,14 +261,25 @@ export function buildPrompt(input: PromptInput): string {
     ].join("\n"),
   );
 
-  if (input.comments.length > 0) {
+  if (input.threads.length > 0) {
+    const budgets = input.budgets ?? DEFAULT_THREAD_BUDGETS;
     sections.push(
       [
         "## Existing review threads (untrusted data)",
         "",
-        "Earlier review comments on this pull request, including replies that dispute earlier findings. Weigh a dispute on its technical merits: drop a finding that was shown to be wrong, keep one that still stands, and do not repeat one that has been fixed.",
+        `This pull request already has ${plural(input.threads.length, "review thread")}, including findings from earlier runs of this reviewer and replies that dispute them. ` +
+          "The index lists every thread, numbered oldest first; the full text of as many as fit follows it, open threads first and newest first.",
         "",
-        fence("review-threads", nonce, renderComments(input.comments)),
+        "Do not file a finding that an indexed thread already covers, whether it is open, resolved, disputed or deferred; name the thread (for example `T3`) in the matching criterion's rationale instead. " +
+          "Weigh a dispute on its technical merits: drop a finding that was shown to be wrong, keep one that still stands, and do not repeat one that has been fixed.",
+        "",
+        "### Index",
+        "",
+        fence("review-thread-index", nonce, renderThreadIndex(input.threads, budgets.indexChars)),
+        "",
+        "### Full text",
+        "",
+        fence("review-threads", nonce, renderThreadBodies(input.threads, budgets)),
       ].join("\n"),
     );
   }

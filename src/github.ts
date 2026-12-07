@@ -77,13 +77,21 @@ export interface PullFileResponse {
   patch?: string;
 }
 
-export interface ReviewComment {
-  id: number;
-  in_reply_to_id?: number;
+export interface ReviewThreadComment {
+  author: string;
+  /** True when the author is a GitHub App (bot) account. */
+  authorIsBot: boolean;
+  body: string;
+  createdAt: string;
+}
+
+/** A pull request review thread: its root comment first, then the replies, oldest first. */
+export interface ReviewThread {
   path: string;
   line: number | null;
-  body: string;
-  user: { login: string } | null;
+  isResolved: boolean;
+  isOutdated: boolean;
+  comments: ReviewThreadComment[];
 }
 
 export interface ReviewCommentInput {
@@ -123,11 +131,82 @@ export function splitRepo(fullName: string): { owner: string; repo: string } {
   return { owner: match[1], repo: match[2] };
 }
 
+interface GraphQLComment {
+  author: { __typename: string; login: string } | null;
+  body: string;
+  createdAt: string;
+}
+
+interface GraphQLCommentConnection {
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+  nodes: Array<GraphQLComment | null> | null;
+}
+
+interface ThreadsPage {
+  repository: {
+    pullRequest: {
+      reviewThreads: {
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        nodes: Array<{
+          id: string;
+          path: string;
+          line: number | null;
+          originalLine: number | null;
+          isResolved: boolean;
+          isOutdated: boolean;
+          comments: GraphQLCommentConnection;
+        } | null> | null;
+      } | null;
+    } | null;
+  } | null;
+}
+
+interface ThreadCommentsPage {
+  node: { comments: GraphQLCommentConnection } | null;
+}
+
+const COMMENT_FIELDS = "pageInfo { hasNextPage endCursor } nodes { author { __typename login } body createdAt }";
+
+const THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id path line originalLine isResolved isOutdated
+          comments(first: 100) { ${COMMENT_FIELDS} }
+        }
+      }
+    }
+  }
+}`;
+
+const THREAD_COMMENTS_QUERY = `query($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $after) { ${COMMENT_FIELDS} }
+    }
+  }
+}`;
+
+function toThreadComment(comment: GraphQLComment): ReviewThreadComment {
+  const isBot = comment.author?.__typename === "Bot";
+  const login = comment.author?.login ?? "ghost";
+  return {
+    // GraphQL gives a bot's login without the `[bot]` suffix that REST and the UI show.
+    author: isBot && !login.endsWith("[bot]") ? `${login}[bot]` : login,
+    authorIsBot: isBot,
+    body: comment.body,
+    createdAt: comment.createdAt,
+  };
+}
+
 export class GitHubApp {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly installations = new Map<string, number>();
   private readonly tokens = new Map<number, CachedToken>();
+  private slug: Promise<string> | null = null;
 
   constructor(private readonly options: GitHubAppOptions) {
     this.fetchImpl = options.fetch ?? fetch;
@@ -187,6 +266,18 @@ export class GitHubApp {
       permissions: Record<string, string>;
       events: string[];
     };
+  }
+
+  /** The App's slug, which is also its bot login without the `[bot]` suffix. */
+  async appSlug(): Promise<string> {
+    this.slug ??= this.app().then(
+      (app) => app.slug,
+      (error: unknown) => {
+        this.slug = null;
+        throw error;
+      },
+    );
+    return this.slug;
   }
 
   async installationId(fullName: string): Promise<number> {
@@ -263,8 +354,74 @@ export class GitHubApp {
     return this.paginate(fullName, `${this.repoPath(fullName)}/pulls/${number}/files`, 30);
   }
 
-  listReviewComments(fullName: string, number: number): Promise<ReviewComment[]> {
-    return this.paginate(fullName, `${this.repoPath(fullName)}/pulls/${number}/comments`, 5);
+  private async graphql<T>(fullName: string, query: string, variables: Record<string, unknown>): Promise<T> {
+    const result = await this.request<{ data?: T; errors?: Array<{ message?: string }> }>(
+      fullName,
+      "POST",
+      "/graphql",
+      { query, variables },
+    );
+    if (result.errors !== undefined && result.errors.length > 0) {
+      const message = result.errors.map((error) => error.message ?? "unknown error").join("; ");
+      throw new GitHubApiError(200, "POST", "/graphql", message.slice(0, 500));
+    }
+    if (result.data === undefined) throw new GitHubApiError(200, "POST", "/graphql", "no data");
+    return result.data;
+  }
+
+  /**
+   * Every review thread on a pull request with its resolved and outdated
+   * state, oldest first, each with all of its comments.
+   */
+  async listReviewThreads(fullName: string, number: number, maxPages = 30): Promise<ReviewThread[]> {
+    const { owner, repo } = splitRepo(fullName);
+    const threads: ReviewThread[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < maxPages; page += 1) {
+      const data: ThreadsPage = await this.graphql<ThreadsPage>(fullName, THREADS_QUERY, {
+        owner,
+        repo,
+        number,
+        after,
+      });
+      const connection = data.repository?.pullRequest?.reviewThreads;
+      if (connection === undefined || connection === null) {
+        throw new GitHubApiError(200, "POST", "/graphql", `pull request ${fullName}#${number} not found`);
+      }
+      for (const node of connection.nodes ?? []) {
+        if (node === null) continue;
+        const comments = (node.comments.nodes ?? []).flatMap((comment) =>
+          comment === null ? [] : [toThreadComment(comment)],
+        );
+        let cursor = node.comments.pageInfo.endCursor;
+        let more = node.comments.pageInfo.hasNextPage;
+        while (more) {
+          const extra: ThreadCommentsPage = await this.graphql<ThreadCommentsPage>(
+            fullName,
+            THREAD_COMMENTS_QUERY,
+            { id: node.id, after: cursor },
+          );
+          const page = extra.node?.comments;
+          if (page === undefined) break;
+          for (const comment of page.nodes ?? []) {
+            if (comment !== null) comments.push(toThreadComment(comment));
+          }
+          cursor = page.pageInfo.endCursor;
+          more = page.pageInfo.hasNextPage;
+        }
+        if (comments.length === 0) continue;
+        threads.push({
+          path: node.path,
+          line: node.line ?? node.originalLine ?? null,
+          isResolved: node.isResolved,
+          isOutdated: node.isOutdated,
+          comments,
+        });
+      }
+      if (!connection.pageInfo.hasNextPage) break;
+      after = connection.pageInfo.endCursor;
+    }
+    return threads;
   }
 
   /** A file's text at a ref, or null when it does not exist there. */

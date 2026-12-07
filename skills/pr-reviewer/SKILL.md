@@ -63,6 +63,7 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `fallbackReviewerProvider`, `fallbackReviewerModel` | Reviewer otherwise. |
 | `claudeTrailerPattern`, `codexTrailerPattern` | Regular expressions matched against `Co-Authored-By` values. |
 | `rubricPath`, `rulebookPath` | Paths in the target repository. An empty `rulebookPath` means no rulebook. |
+| `threadIndexChars`, `threadBodyChars`, `threadCommentChars` | Prompt character budgets for existing review threads: the one-line-per-thread index (default 12,000), the full thread text (default 20,000), and any one comment in it (default 1,500). The index lists every thread unless it overflows, then drops the oldest resolved entries first. See "Existing review threads" in the spec. |
 | `checkName` | Check run name; the target repository's ruleset must require the same name. |
 | `timeoutMinutes` | Minutes before an unfinished review fails (5-240). |
 | `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |

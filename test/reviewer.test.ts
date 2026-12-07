@@ -2,13 +2,14 @@ import Database from "better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { compileTrailerPattern } from "../src/authorship.js";
 import type { GitRunner } from "../src/git.js";
-import { GitHubApiError, type PullRequest } from "../src/github.js";
+import { GitHubApiError, type PullRequest, type ReviewThread } from "../src/github.js";
 import {
   ReviewService,
   type GitHubClient,
   type ResolvedSettings,
   type ThreadGateway,
 } from "../src/reviewer.js";
+import { DEFAULT_THREAD_BUDGETS } from "../src/prompt.js";
 import { MIGRATIONS, ReviewStore } from "../src/store.js";
 import { submissionSchema } from "../src/verdict.js";
 
@@ -55,6 +56,7 @@ function setup() {
     commits: [CLAUDE, CLAUDE, "human"],
     rejectInline: false,
     notCollaborators: [] as string[],
+    threads: [] as ReviewThread[],
   };
   const requestedReviewers: string[] = [];
   const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
@@ -64,7 +66,8 @@ function setup() {
     listPullCommits: async () =>
       state.commits.map((message, index) => ({ sha: `c${index}`, commit: { message }, parents: [{}] })),
     listPullFiles: async () => [{ filename: "a.cs", status: "modified", patch: "@@ -1,2 +1,3 @@\n a\n+b\n c" }],
-    listReviewComments: async () => [],
+    listReviewThreads: async () => state.threads,
+    appSlug: async () => "bb-review",
     getFileText: async (_repo, path) => state.files.get(path) ?? null,
     createCheckRun: async (_repo, args) => {
       checks.push({ id: checks.length + 1, sha: args.headSha, title: args.output.title });
@@ -128,6 +131,7 @@ function setup() {
     },
     rubricPath: ".github/review-rubric.md",
     rulebookPath: ".github/copilot-instructions.md",
+    threadBudgets: DEFAULT_THREAD_BUDGETS,
     checkName: "bb-review",
     timeoutMs: 45 * 60_000,
     permissionMode: "auto",
@@ -198,6 +202,35 @@ describe("ReviewService", () => {
     expect(t.threadLog).toEqual(["stop thr_1", "archive thr_1"]);
     expect(t.gitCalls.at(-1)).toMatch(/^remove /);
     expect(t.store.get(1)!.cleaned).toBe(true);
+  });
+
+  it("puts existing review threads in the prompt, marking the bot's own", async () => {
+    t.state.threads = [
+      {
+        path: "a.cs",
+        line: 2,
+        isResolved: true,
+        isOutdated: false,
+        comments: [
+          { author: "bb-review[bot]", authorIsBot: true, body: "**[medium]** `Tests / coverage` **No test**\n\nAdd one.", createdAt: "2026-01-01T00:00:00Z" },
+          { author: "author", authorIsBot: false, body: "Added in abc.", createdAt: "2026-01-02T00:00:00Z" },
+        ],
+      },
+      {
+        path: "b.cs",
+        line: null,
+        isResolved: false,
+        isOutdated: true,
+        comments: [{ author: "carol", authorIsBot: false, body: "Why this?", createdAt: "2026-01-03T00:00:00Z" }],
+      },
+    ];
+    await push();
+    const prompt = t.spawned[0]!.prompt;
+    expect(prompt).toContain(
+      "T1 [resolved] a.cs:2 (by this bot, 1 reply): **[medium]** `Tests / coverage` **No test**",
+    );
+    expect(prompt).toContain("T2 [open, outdated] b.cs (by carol, 0 replies): Why this?");
+    expect(prompt).toContain("reply by author:\nAdded in abc.");
   });
 
   it("fails the check when the result requests changes", async () => {

@@ -20,7 +20,7 @@ import {
   type PullRequest,
   type ReviewCommentInput,
 } from "./github.js";
-import { buildPrompt, NUDGE_PROMPT, type PromptComment } from "./prompt.js";
+import { buildPrompt, NUDGE_PROMPT, type PromptThread, type ThreadBudgets } from "./prompt.js";
 import type { ReviewRecord, ReviewStore, ReviewTrigger } from "./store.js";
 import {
   computeVerdict,
@@ -40,6 +40,7 @@ export interface ResolvedSettings {
   patterns: TrailerPatterns;
   rubricPath: string;
   rulebookPath: string;
+  threadBudgets: ThreadBudgets;
   checkName: string;
   timeoutMs: number;
   permissionMode: "accept-edits" | "auto" | "full";
@@ -74,7 +75,8 @@ export type GitHubClient = Pick<
   | "getPull"
   | "listPullCommits"
   | "listPullFiles"
-  | "listReviewComments"
+  | "listReviewThreads"
+  | "appSlug"
   | "getFileText"
   | "createCheckRun"
   | "completeCheckRun"
@@ -309,13 +311,17 @@ export class ReviewService {
       settings.rulebookPath === ""
         ? null
         : await github.getFileText(repo, settings.rulebookPath, defaultBranch);
-    const comments: PromptComment[] = (await github.listReviewComments(repo, pr.number)).map(
-      (comment) => ({
-        author: comment.user?.login ?? "unknown",
-        path: comment.path,
-        line: comment.line,
-        body: comment.body,
-        isReply: comment.in_reply_to_id !== undefined,
+    const botLogin = `${(await github.appSlug()).toLowerCase()}[bot]`;
+    const threads: PromptThread[] = (await github.listReviewThreads(repo, pr.number)).map(
+      (thread) => ({
+        path: thread.path,
+        line: thread.line,
+        resolved: thread.isResolved,
+        outdated: thread.isOutdated,
+        rootByBot:
+          thread.comments[0]?.authorIsBot === true &&
+          thread.comments[0].author.toLowerCase() === botLogin,
+        comments: thread.comments.map((comment) => ({ author: comment.author, body: comment.body })),
       }),
     );
 
@@ -347,7 +353,8 @@ export class ReviewService {
       rubricPath: settings.rubricPath,
       rulebook,
       rulebookPath: settings.rulebookPath,
-      comments,
+      threads,
+      budgets: settings.threadBudgets,
     });
     const thread = await deps.threads.spawn({
       projectId: review.projectId,

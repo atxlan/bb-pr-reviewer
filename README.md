@@ -9,7 +9,7 @@ The design is in [SPEC.md](SPEC.md). Day-to-day operation is in [skills/pr-revie
 1. GitHub sends `pull_request` and `issue_comment` webhooks to the plugin. Every delivery must carry a valid `X-Hub-Signature-256`; anything else gets a 401.
 2. For a push to an open, non-draft pull request from a branch in the repository, the plugin posts an in-progress `bb-review` check on the head commit and stops any review of an older head.
 3. It counts `Co-Authored-By` trailers over the pull request's commits to pick the reviewer provider and model.
-4. It fetches the head commit with an App installation token, creates a detached git worktree at that commit, and starts a bb thread there. The prompt carries the rubric and rulebook from the default branch.
+4. It fetches the head commit with an App installation token, creates a detached git worktree at that commit, and starts a bb thread there. The prompt carries the rubric and rulebook from the default branch, and the pull request's existing review threads: an index of every thread, then as much full text as fits, so the reviewer does not re-file a finding that already has a thread.
 5. The thread calls the `submit_pr_review` tool with scores and findings. The plugin validates them, computes the verdict, posts a pull request review with inline comments, and completes the check on the same commit.
 
 A `/review` comment from the pull request author or a CODEOWNERS user reruns the review on the current head.
@@ -44,6 +44,18 @@ tailscale funnel --bg --set-path /api/v1/plugins/pr-reviewer/http/webhook \
 
 Then, in the target repository's ruleset, require the `bb-review` status check with the App as its source.
 
+### Prompt budgets for existing review threads
+
+| Setting | Default | Limits |
+| --- | --- | --- |
+| `threadIndexChars` | 12000 | The one-line-per-thread index. Every thread is listed unless it overflows; then the oldest resolved entries go first. |
+| `threadBodyChars` | 20000 | Full thread text, open threads first, newest first. |
+| `threadCommentChars` | 1500 | Any one comment in that full text. |
+
+```sh
+bb plugin config pr-reviewer set threadIndexChars 20000
+```
+
 ## Cloning a private target repository
 
 The App clones private repositories itself with [scripts/git-credential-github-app](scripts/git-credential-github-app), a git credential helper that mints an installation token on each call. See "Repo access" in the spec. The plugin does not use that script for its own fetches; it mints tokens in-process from its settings.
@@ -61,7 +73,7 @@ bb plugin build     # writes dist/
 | --- | --- |
 | `server.ts` | Plugin entry: settings, webhook route, agent tool, events, schedule, CLI. |
 | `src/reviewer.ts` | The review lifecycle, with every dependency injected. |
-| `src/github.ts` | App JWT, installation tokens, REST calls. |
+| `src/github.ts` | App JWT, installation tokens, REST calls, review threads over GraphQL. |
 | `src/webhook.ts` | Signature verification and event filtering. |
 | `src/authorship.ts` | Trailer classification and reviewer selection. |
 | `src/verdict.ts` | Result schema, verdict rule, review body. |

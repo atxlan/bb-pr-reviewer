@@ -40,6 +40,23 @@ The bot does not respond to replies on its findings. To have it reconsider, some
 
 Only the PR author and the users listed in the target repo's `CODEOWNERS` may trigger it. A `/review` from anyone else is ignored.
 
+### Existing review threads
+
+Every review, not only a `/review` rerun, sees the pull request's existing review threads, so it does not re-file a finding that already has one. The plugin fetches them with GraphQL (`pullRequest.reviewThreads`), which groups replies under their root comment and gives each thread's resolved and outdated state.
+
+The prompt carries them in two parts, both fenced as untrusted data:
+
+1. An index with one line per thread, numbered `T1`, `T2`, … oldest first: state (open or resolved, plus outdated), path and line, the root comment's author (or "this bot"), the reply count, and the root comment's first line. The bot's findings start with ``**[severity]** `Section / key` **title**``, so that line identifies the finding. The index always lists every thread unless it exceeds `threadIndexChars`; then the oldest resolved entries are dropped first, then the oldest open ones, and a note says how many were omitted.
+2. Full text, filled up to `threadBodyChars` in priority order: open threads before resolved ones, newest first. Each thread shows a header (number, path and line, state, whether this bot started it), its root comment, then its replies in order. When a thread does not fit whole, its latest replies are kept and the earliest dropped, with a note. Each comment is clipped to `threadCommentChars`.
+
+The prompt tells the reviewer not to file a finding that an indexed thread already covers, whether it is open, resolved, disputed or deferred, and to name the thread in the matching criterion's rationale instead. It still weighs disputes on their technical merits.
+
+| Setting | Default | Budget |
+| --- | --- | --- |
+| `threadIndexChars` | 12,000 | The index. |
+| `threadBodyChars` | 20,000 | Full thread text. |
+| `threadCommentChars` | 1,500 | Any one comment in the full text. |
+
 ## Reviewer selection
 
 Authorship is measured by commit count over the PR's commits, excluding merge commits. Each commit is classified by its `Co-Authored-By` trailers:
