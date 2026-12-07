@@ -175,6 +175,11 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Stop reviewing pushes once the round limit is reached (comment /review to run one)",
       default: false,
     },
+    mirrorHumanApproval: {
+      type: "boolean",
+      label: "Approve and pass the check when a person with write access approves the head commit",
+      default: true,
+    },
     permissionMode: {
       type: "select",
       label: "Permission mode for reviewer threads",
@@ -215,6 +220,7 @@ export default async function plugin(bb: BbPluginApi) {
       humanReviewers: parseLogins(s.humanReviewers),
       maxRounds: s.maxReviewRounds,
       stopAtRoundLimit: s.stopAtRoundLimit,
+      mirrorHumanApproval: s.mirrorHumanApproval,
     };
   }
 
@@ -343,7 +349,21 @@ export default async function plugin(bb: BbPluginApi) {
       const decision = decideWebhook(event, payload);
       if (decision.kind === "ignore") return context.json({ ignored: decision.reason });
 
-      // GitHub waits ten seconds for a response; the review runs after it.
+      // GitHub waits ten seconds for a response; the work runs after it.
+      if (decision.kind === "approval") {
+        void service
+          .mirrorApproval(decision)
+          .then((outcome) => {
+            const reason = outcome.status === "approved" ? "" : `: ${outcome.reason}`;
+            bb.log.info(`${decision.repo}#${decision.number}: approval by ${decision.approver}: ${outcome.status}${reason}`);
+          })
+          .catch((error: unknown) => {
+            bb.log.error(
+              `${decision.repo}#${decision.number}: mirroring ${decision.approver}'s approval failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          });
+        return context.json({ accepted: true }, 202);
+      }
       const request =
         decision.kind === "review"
           ? { repo: decision.repo, number: decision.number, trigger: "push" as const }
@@ -541,7 +561,9 @@ export default async function plugin(bb: BbPluginApi) {
                   problem(`App permission ${permission} is ${actual ?? "missing"}, needs ${level}`);
                 }
               }
-              for (const event of ["pull_request", "issue_comment"]) {
+              const events = ["pull_request", "issue_comment"];
+              if (current.mirrorHumanApproval) events.push("pull_request_review");
+              for (const event of events) {
                 if (!app.events.includes(event)) problem(`App is not subscribed to the ${event} event`);
               }
             } catch (error) {

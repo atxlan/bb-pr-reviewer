@@ -6,7 +6,7 @@ The design is in [SPEC.md](SPEC.md). Day-to-day operation is in [skills/pr-revie
 
 ## How it works
 
-1. GitHub sends `pull_request` and `issue_comment` webhooks to the plugin. Every delivery must carry a valid `X-Hub-Signature-256`; anything else gets a 401.
+1. GitHub sends `pull_request`, `issue_comment` and `pull_request_review` webhooks to the plugin. Every delivery must carry a valid `X-Hub-Signature-256`; anything else gets a 401.
 2. For a push to an open, non-draft pull request from a branch in the repository, the plugin posts an in-progress `bb-review` check on the head commit and stops any review of an older head.
 3. It counts `Co-Authored-By` trailers over the pull request's commits to pick the reviewer provider and model.
 4. It fetches the head commit with an App installation token, creates a detached git worktree at that commit, and starts a bb thread there. The prompt carries the rubric and rulebook from the default branch, and the pull request's existing review threads: an index of every thread, then as much full text as fits, so the reviewer does not re-file a finding that already has a thread.
@@ -14,13 +14,15 @@ The design is in [SPEC.md](SPEC.md). Day-to-day operation is in [skills/pr-revie
 
 A `/review` comment from the pull request author or a CODEOWNERS user reruns the review on the current head.
 
+When a person with write access approves the current head, the bot stops any review still running, approves too, and passes the check. Turn this off with `bb plugin config pr-reviewer set mirrorHumanApproval false`.
+
 ## Requirements
 
 - bb 0.51 or later, with the target repository's project checkout on the bb server.
 - `git` on the bb server. `git-lfs` is not needed: reviewer worktrees keep LFS pointers.
 - A GitHub App installed on the target repository:
   - Permissions: Pull requests (read and write), Checks (read and write), Contents (read), Metadata (read).
-  - Events: Pull request, Issue comment.
+  - Events: Pull request, Issue comment, Pull request review.
   - Webhook URL: `https://<public host>/api/v1/plugins/pr-reviewer/http/webhook`, with a webhook secret.
 - In the target repository's default branch: a rubric at `.github/review-rubric.md` (see the Rubric section of the spec). Without it every review fails.
 

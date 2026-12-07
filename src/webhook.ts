@@ -54,9 +54,26 @@ const issueCommentEventSchema = z.object({
   }),
 });
 
+const pullRequestReviewEventSchema = z.object({
+  action: z.string(),
+  repository: repoSchema,
+  pull_request: z.object({
+    number: z.number().int(),
+    state: z.string(),
+    head: z.object({ repo: repoSchema.nullable() }),
+    base: z.object({ repo: repoSchema }),
+  }),
+  review: z.object({
+    state: z.string(),
+    commit_id: z.string(),
+    user: z.object({ login: z.string(), type: z.string().optional() }).nullable(),
+  }),
+});
+
 export type WebhookDecision =
   | { kind: "review"; repo: string; number: number; sha: string }
   | { kind: "command"; repo: string; number: number; commenter: string }
+  | { kind: "approval"; repo: string; number: number; sha: string; approver: string }
   | { kind: "ignore"; reason: string };
 
 export function isReviewCommand(body: string | null): boolean {
@@ -93,6 +110,29 @@ export function decideWebhook(event: string, payload: unknown): WebhookDecision 
       repo: repository.full_name,
       number: issue.number,
       commenter: comment.user.login,
+    };
+  }
+  if (event === "pull_request_review") {
+    const parsed = pullRequestReviewEventSchema.safeParse(payload);
+    if (!parsed.success) return { kind: "ignore", reason: "malformed pull_request_review payload" };
+    const { action, repository, pull_request: pr, review } = parsed.data;
+    if (action !== "submitted") return { kind: "ignore", reason: `pull_request_review action ${action}` };
+    if (review.state.toLowerCase() !== "approved") {
+      return { kind: "ignore", reason: `review state ${review.state}` };
+    }
+    if (review.user === null || review.user.type === "Bot") {
+      return { kind: "ignore", reason: "approval is not from a person" };
+    }
+    if (pr.state !== "open") return { kind: "ignore", reason: "pull request is not open" };
+    if (pr.head.repo === null || pr.head.repo.full_name !== pr.base.repo.full_name) {
+      return { kind: "ignore", reason: "pull request comes from a fork" };
+    }
+    return {
+      kind: "approval",
+      repo: repository.full_name,
+      number: pr.number,
+      sha: review.commit_id,
+      approver: review.user.login,
     };
   }
   return { kind: "ignore", reason: `event ${event}` };

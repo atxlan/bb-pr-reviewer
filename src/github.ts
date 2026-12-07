@@ -502,6 +502,25 @@ export class GitHubApp {
     );
   }
 
+  /**
+   * A user's permission on a repository: `admin`, `write` (which includes
+   * maintain), `read` or `none`. Needs only the Metadata permission.
+   */
+  async collaboratorPermission(fullName: string, login: string): Promise<string> {
+    try {
+      const { permission } = await this.request<{ permission: string }>(
+        fullName,
+        "GET",
+        `${this.repoPath(fullName)}/collaborators/${encodeURIComponent(login)}/permission`,
+      );
+      return permission;
+    } catch (error) {
+      // GitHub answers 404 for a user who is not a collaborator.
+      if (error instanceof GitHubApiError && error.status === 404) return "none";
+      throw error;
+    }
+  }
+
   /** Ask a user to review a pull request. Fails for the author and for non-collaborators. */
   async requestReviewer(fullName: string, number: number, login: string): Promise<void> {
     await this.request(

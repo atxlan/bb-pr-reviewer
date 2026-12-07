@@ -57,6 +57,7 @@ function setup() {
     rejectInline: false,
     notCollaborators: [] as string[],
     threads: [] as ReviewThread[],
+    permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
   const requestedReviewers: string[] = [];
   const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
@@ -91,6 +92,7 @@ function setup() {
       }
       requestedReviewers.push(login);
     },
+    collaboratorPermission: async (_repo, login) => state.permissions.get(login) ?? "none",
     installationToken: async () => "token",
   };
 
@@ -139,6 +141,7 @@ function setup() {
     humanReviewers: [],
     maxRounds: 2,
     stopAtRoundLimit: false,
+    mirrorHumanApproval: true,
   };
 
   const service = new ReviewService({
@@ -476,6 +479,68 @@ describe("ReviewService", () => {
       await run(failing);
       expect(t.reviews[1]!.body).not.toContain("Automatic reviews stopped");
       expect((await run(failing)).status).toBe("started");
+    });
+  });
+
+  describe("mirroring a human approval", () => {
+    const approveBy = (approver: string, sha = t.state.pr.head.sha) =>
+      t.service.mirrorApproval({ repo: "o/r", number: 7, sha, approver });
+    const failing = submissionSchema.parse({
+      ...approve,
+      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
+    });
+
+    it("approves and passes the check when a writer approves the head", async () => {
+      await push();
+      await t.service.submit("thr_1", failing);
+      expect(t.checks[0]).toMatchObject({ conclusion: "failure" });
+
+      expect(await approveBy("owner")).toMatchObject({ status: "approved" });
+      expect(t.reviews.at(-1)).toMatchObject({ event: "APPROVE", commitId: SHA1, comments: [] });
+      expect(t.reviews.at(-1)!.body).toContain("`owner` approved this commit");
+      expect(t.checks.at(-1)).toMatchObject({ sha: SHA1, conclusion: "success", title: "Approved by owner" });
+      expect(t.store.get(2)).toMatchObject({ status: "posted", detail: "approve", trigger: "approval", cleaned: true });
+      expect(t.spawned).toHaveLength(1);
+    });
+
+    it("stops a running review so it cannot overrule the approval", async () => {
+      await push();
+      expect(await approveBy("boss")).toMatchObject({ status: "approved" });
+      expect(t.store.get(1)).toMatchObject({ status: "superseded", detail: "approved by boss" });
+      expect(t.checks[0]).toMatchObject({ conclusion: "cancelled", title: "Superseded by a human approval" });
+      expect(t.threadLog).toContain("stop thr_1");
+
+      expect(await t.service.submit("thr_1", failing)).toMatchObject({ ok: false });
+      expect(t.reviews).toHaveLength(1);
+      expect(t.reviews[0]!.event).toBe("APPROVE");
+    });
+
+    it("ignores readers, the author, stale commits, repeats, and the setting turned off", async () => {
+      expect(await approveBy("reader")).toMatchObject({ status: "skipped", reason: expect.stringContaining("read") });
+      expect(await approveBy("stranger")).toMatchObject({ status: "skipped" });
+      expect(await approveBy("author")).toMatchObject({ status: "skipped" });
+      expect(await approveBy("owner", SHA2)).toMatchObject({ status: "skipped", reason: expect.stringContaining("older") });
+      t.settings.mirrorHumanApproval = false;
+      expect(await approveBy("owner")).toMatchObject({ status: "skipped" });
+      t.settings.mirrorHumanApproval = true;
+      expect(await approveBy("owner")).toMatchObject({ status: "approved" });
+      expect(await approveBy("boss")).toMatchObject({ status: "skipped", reason: expect.stringContaining("already") });
+      expect(t.reviews).toHaveLength(1);
+      expect(t.checks).toHaveLength(1);
+    });
+
+    it("resets the round count so push reviews resume after the limit", async () => {
+      t.settings.stopAtRoundLimit = true;
+      for (const sha of [SHA1, SHA2]) {
+        t.state.pr.head.sha = sha;
+        const outcome = await push();
+        if (outcome.status === "started") await t.service.submit(outcome.threadId, failing);
+      }
+      t.state.pr.head.sha = "3".repeat(40);
+      expect((await push()).status).toBe("skipped");
+      expect(await approveBy("owner")).toMatchObject({ status: "approved" });
+      t.state.pr.head.sha = "4".repeat(40);
+      expect((await push()).status).toBe("started");
     });
   });
 });

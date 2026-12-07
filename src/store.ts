@@ -11,7 +11,8 @@ export type ReviewStatus =
   | "superseded" // a newer commit replaced it
   | "dropped"; // result arrived after the head moved
 
-export type ReviewTrigger = "push" | "command" | "manual";
+/** `approval` records a human approval the bot mirrored; no reviewer thread ran. */
+export type ReviewTrigger = "push" | "command" | "manual" | "approval";
 
 export interface ReviewRecord {
   id: number;
@@ -235,6 +236,17 @@ export class ReviewStore {
       .all(filter.repo, filter.pr) as Array<{ detail: string | null }>;
     const firstOther = rows.findIndex((row) => row.detail !== "request_changes");
     return firstOther === -1 ? rows.length : firstOther;
+  }
+
+  /** Whether the bot already posted an approval of this commit. */
+  approved(filter: { repo: string; pr: number; sha: string }): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM reviews WHERE status = 'posted' AND detail = 'approve' AND repo = ? AND pr = ? AND sha = ? LIMIT 1`,
+        )
+        .get(filter.repo, filter.pr, filter.sha) !== undefined
+    );
   }
 
   /** Whether human reviewers were already requested on a pull request. */

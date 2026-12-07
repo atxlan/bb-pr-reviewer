@@ -51,6 +51,8 @@ export interface ResolvedSettings {
   maxRounds: number;
   /** Stop reviewing pushes once `maxRounds` reviews in a row requested changes. */
   stopAtRoundLimit: boolean;
+  /** Approve and pass the check when a person with write access approves the head commit. */
+  mirrorHumanApproval: boolean;
 }
 
 /** Parse a comma- or whitespace-separated list of GitHub logins; throws on an invalid one. */
@@ -82,6 +84,7 @@ export type GitHubClient = Pick<
   | "completeCheckRun"
   | "createReview"
   | "requestReviewer"
+  | "collaboratorPermission"
   | "installationToken"
 >;
 
@@ -129,6 +132,11 @@ export interface ReviewDeps {
 
 export type RequestOutcome =
   | { status: "started"; reviewId: number; threadId: string }
+  | { status: "skipped"; reason: string }
+  | { status: "failed"; reviewId: number; reason: string };
+
+export type ApprovalOutcome =
+  | { status: "approved"; reviewId: number }
   | { status: "skipped"; reason: string }
   | { status: "failed"; reviewId: number; reason: string };
 
@@ -260,6 +268,115 @@ export class ReviewService {
     } catch (error) {
       const reason = errorMessage(error);
       await this.fail(review.id, `The review could not start: ${reason}`);
+      return { status: "failed", reviewId: review.id, reason };
+    }
+  }
+
+  /**
+   * A person approved a pull request. If they may approve it and the approval
+   * is for the current head, the bot approves too and passes the check, so the
+   * person's decision is not held up by the bot's.
+   */
+  mirrorApproval(args: {
+    repo: string;
+    number: number;
+    sha: string;
+    approver: string;
+  }): Promise<ApprovalOutcome> {
+    return this.serialize(`${args.repo.toLowerCase()}#${args.number}`, () =>
+      this.approveFor(args),
+    );
+  }
+
+  private async approveFor(args: {
+    repo: string;
+    number: number;
+    sha: string;
+    approver: string;
+  }): Promise<ApprovalOutcome> {
+    const { deps } = this;
+    const settings = await deps.settings();
+    if (!settings.mirrorHumanApproval) {
+      return { status: "skipped", reason: "mirrorHumanApproval is off" };
+    }
+    const projectId = settings.repos.get(args.repo.toLowerCase());
+    if (projectId === undefined) {
+      return { status: "skipped", reason: `${args.repo} is not in the repos setting` };
+    }
+    const github = await deps.github();
+    const pr = await github.getPull(args.repo, args.number);
+    const repo = pr.base.repo.full_name;
+    if (pr.state !== "open") return { status: "skipped", reason: "pull request is not open" };
+    if (isFork(pr)) return { status: "skipped", reason: "pull request comes from a fork" };
+    const sha = pr.head.sha;
+    if (args.sha !== sha) {
+      return { status: "skipped", reason: `${args.approver} approved an older commit` };
+    }
+    if (args.approver.toLowerCase() === pr.user.login.toLowerCase()) {
+      return { status: "skipped", reason: "the author cannot approve their own pull request" };
+    }
+    const botLogin = `${(await github.appSlug()).toLowerCase()}[bot]`;
+    if (args.approver.toLowerCase() === botLogin) {
+      return { status: "skipped", reason: "the approval is the bot's own" };
+    }
+    // Only an approval GitHub itself would count: write access or higher.
+    const permission = await github.collaboratorPermission(repo, args.approver);
+    if (permission !== "admin" && permission !== "write") {
+      return {
+        status: "skipped",
+        reason: `${args.approver} has ${permission} permission; approving needs write`,
+      };
+    }
+    if (deps.store.approved({ repo, pr: pr.number, sha })) {
+      return { status: "skipped", reason: "the bot already approved this commit" };
+    }
+
+    // The person has decided; a review still running would only overrule them.
+    for (const active of deps.store.active({ repo, pr: pr.number })) {
+      await this.supersede(active, {
+        detail: `approved by ${args.approver}`,
+        title: "Superseded by a human approval",
+        summary: `\`${args.approver}\` approved this pull request, so this review was stopped.`,
+      });
+    }
+
+    const summary =
+      `\`${args.approver}\` approved this commit, so bb approves it too. ` +
+      "No automated review was run for this approval.";
+    const checkRunId = await github.createCheckRun(repo, {
+      name: settings.checkName,
+      headSha: sha,
+      output: { title: "Approving", summary },
+    });
+    const review = deps.store.insert({
+      repo,
+      pr: pr.number,
+      sha,
+      trigger: "approval",
+      projectId,
+      checkRunId,
+    });
+    // No thread or worktree to clean up.
+    deps.store.update(review.id, { cleaned: true });
+    try {
+      await github.createReview(repo, pr.number, {
+        commitId: sha,
+        event: "APPROVE",
+        body: `## bb review: Approved by a person\n\n${summary}`,
+        comments: [],
+      });
+      await this.completeCheck(
+        review,
+        "success",
+        { title: `Approved by ${args.approver}`.slice(0, 250), summary },
+        true,
+      );
+      deps.store.transition(review.id, "running", "posted", { detail: "approve" });
+      deps.log.info(`review ${review.id}: mirrored ${args.approver}'s approval of ${repo}#${pr.number}`);
+      return { status: "approved", reviewId: review.id };
+    } catch (error) {
+      const reason = errorMessage(error);
+      await this.fail(review.id, `Approving after ${args.approver}'s approval failed: ${reason}`);
       return { status: "failed", reviewId: review.id, reason };
     }
   }
@@ -450,6 +567,8 @@ export class ReviewService {
           ...(escalation === undefined ? {} : { escalation }),
           ...(stopped ? { stoppedAfter: settings.maxRounds } : {}),
         });
+      // A human approval may have superseded this review while it was being prepared.
+      if (deps.store.get(review.id)?.status !== "submitted") return;
       const event = verdict.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES";
       let body = bodyFor(general, inline.length);
       try {
@@ -564,15 +683,19 @@ export class ReviewService {
     await this.cleanup(review);
   }
 
-  private async supersede(review: ReviewRecord): Promise<void> {
-    const { deps } = this;
-    if (!deps.store.transition(review.id, review.status, "superseded", { detail: "newer commit pushed" })) {
-      return;
-    }
-    await this.completeCheck(review, "cancelled", {
+  private async supersede(
+    review: ReviewRecord,
+    why = {
+      detail: "newer commit pushed",
       title: "Superseded by a newer commit",
       summary: "The pull request head moved, so this review was stopped.",
-    });
+    },
+  ): Promise<void> {
+    const { deps } = this;
+    if (!deps.store.transition(review.id, review.status, "superseded", { detail: why.detail })) {
+      return;
+    }
+    await this.completeCheck(review, "cancelled", { title: why.title, summary: why.summary });
     await this.cleanup(review);
   }
 

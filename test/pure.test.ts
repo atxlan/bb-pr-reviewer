@@ -186,6 +186,45 @@ describe("webhook", () => {
   });
 });
 
+describe("pull request review webhook", () => {
+  const review = (extra: { action?: string; state?: string; user?: unknown; pr?: Record<string, unknown> } = {}) => ({
+    action: extra.action ?? "submitted",
+    repository: { full_name: "o/r" },
+    pull_request: {
+      number: 7,
+      state: "open",
+      head: { repo: { full_name: "o/r" } },
+      base: { repo: { full_name: "o/r" } },
+      ...extra.pr,
+    },
+    review: {
+      state: extra.state ?? "approved",
+      commit_id: "abc",
+      user: extra.user === undefined ? { login: "alice", type: "User" } : extra.user,
+    },
+  });
+
+  it("turns a person's approval into an approval decision", () => {
+    expect(decideWebhook("pull_request_review", review())).toEqual({
+      kind: "approval",
+      repo: "o/r",
+      number: 7,
+      sha: "abc",
+      approver: "alice",
+    });
+  });
+
+  it("ignores other states and actions, bots, forks and closed pull requests", () => {
+    expect(decideWebhook("pull_request_review", review({ state: "changes_requested" })).kind).toBe("ignore");
+    expect(decideWebhook("pull_request_review", review({ state: "commented" })).kind).toBe("ignore");
+    expect(decideWebhook("pull_request_review", review({ action: "dismissed" })).kind).toBe("ignore");
+    expect(decideWebhook("pull_request_review", review({ user: { login: "x[bot]", type: "Bot" } })).kind).toBe("ignore");
+    expect(decideWebhook("pull_request_review", review({ user: null })).kind).toBe("ignore");
+    expect(decideWebhook("pull_request_review", review({ pr: { head: { repo: { full_name: "f/r" } } } })).kind).toBe("ignore");
+    expect(decideWebhook("pull_request_review", review({ pr: { state: "closed" } })).kind).toBe("ignore");
+  });
+});
+
 describe("github app auth", () => {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();

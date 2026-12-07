@@ -69,6 +69,7 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |
 | `maxReviewRounds` | Reviews in a row that must request changes before `humanReviewers` are asked (1-20, default 3). An approval resets the count; humans are asked once per pull request. |
 | `stopAtRoundLimit` | Stop reviewing pushes once `maxReviewRounds` reviews in a row requested changes, so agents answering each review with another push do not loop. The last review says so. `/review` still runs; an approval resumes push reviews. Default off. |
+| `mirrorHumanApproval` | When a person with write access (not the author) approves the current head, stop any running review, approve too and pass the check. Its status row has trigger `approval` and no thread. Needs the App subscribed to the Pull request review event. Default on. |
 | `permissionMode` | Permission mode of reviewer threads. |
 | `archiveThreads` | Archive reviewer threads when they finish. |
 

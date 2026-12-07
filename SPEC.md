@@ -57,6 +57,19 @@ The prompt tells the reviewer not to file a finding that an indexed thread alrea
 | `threadBodyChars` | 20,000 | Full thread text. |
 | `threadCommentChars` | 1,500 | Any one comment in the full text. |
 
+### Human approval
+
+With `mirrorHumanApproval` on (the default), when a person approves a pull request the bot approves it too, so the required check goes green. Without this, a failing `bb-review` check would block a human's decision to merge.
+
+The plugin acts on a `pull_request_review` event with action `submitted` and state `approved`, from a user who is not a bot. It only acts when all of these are true:
+
+- the approval is for the pull request's current head commit
+- the approver is not the pull request's author
+- the approver has write or admin permission on the repository, which is the same bar GitHub uses to count an approval
+- the bot has not already approved that commit
+
+When they are, the plugin stops any bot review still running on the pull request, so it cannot overrule the person. It then posts an Approve review and a successful `bb-review` check on that commit, both naming the approver. No reviewer thread runs. The approval resets the round count (see Human escalation), so if `stopAtRoundLimit` had paused push reviews, they resume. A later push is reviewed as usual.
+
 ## Reviewer selection
 
 Authorship is measured by commit count over the PR's commits, excluding merge commits. Each commit is classified by its `Co-Authored-By` trailers:
@@ -120,7 +133,7 @@ Changes at cutover: add `bb-review` as a required status check, and remove the C
 ## GitHub App
 
 Permissions: Pull requests (read and write), Checks (read and write), Contents (read), Metadata (read).
-Events: Pull request, Issue comment (for `/review`).
+Events: Pull request, Issue comment (for `/review`), Pull request review (for `mirrorHumanApproval`).
 Webhook URL: the Funnel URL of the plugin endpoint. Webhook secret and the App private key are stored as plugin secrets.
 
 ## Repo access
