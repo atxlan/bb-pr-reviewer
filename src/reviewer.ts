@@ -45,6 +45,8 @@ export interface ResolvedSettings {
   timeoutMs: number;
   permissionMode: "accept-edits" | "auto" | "full";
   archiveThreads: boolean;
+  /** GitHub logins allowed to run `/review` besides the author and code owners. */
+  reviewCommandUsers: string[];
   /** GitHub logins asked to review once the round limit is reached. Empty turns it off. */
   humanReviewers: string[];
   /** Reviews in a row that must request changes before humans are asked. */
@@ -84,6 +86,7 @@ export type GitHubClient = Pick<
   | "completeCheckRun"
   | "createReview"
   | "requestReviewer"
+  | "createIssueComment"
   | "collaboratorPermission"
   | "installationToken"
 >;
@@ -208,8 +211,13 @@ export class ReviewService {
     const github = await deps.github();
     const pr = await github.getPull(args.repo, args.number);
     const repo = pr.base.repo.full_name;
-    if (pr.state !== "open") return { status: "skipped", reason: "pull request is not open" };
-    if (isFork(pr)) return { status: "skipped", reason: "pull request comes from a fork" };
+    // A refused `/review` says why on the pull request; otherwise nothing visible happens.
+    const skip = async (reason: string): Promise<RequestOutcome> => {
+      if (args.trigger === "command") await this.explainRefusal(github, repo, pr.number, args.commenter, reason);
+      return { status: "skipped", reason };
+    };
+    if (pr.state !== "open") return skip("pull request is not open");
+    if (isFork(pr)) return skip("pull request comes from a fork");
     if (pr.draft && args.trigger === "push") {
       return { status: "skipped", reason: "pull request is a draft" };
     }
@@ -218,11 +226,11 @@ export class ReviewService {
     if (args.trigger === "command") {
       const commenter = args.commenter ?? "";
       const codeowners = await this.codeowners(github, repo, defaultBranch);
-      if (!mayTriggerReview({ commenter, prAuthor: pr.user.login, codeowners })) {
-        return {
-          status: "skipped",
-          reason: `${commenter || "commenter"} is neither the author nor a code owner`,
-        };
+      const allowed = new Set(settings.reviewCommandUsers.map((login) => login.toLowerCase()));
+      if (!mayTriggerReview({ commenter, prAuthor: pr.user.login, codeowners, allowed })) {
+        return skip(
+          `${commenter || "the commenter"} is not the author, a code owner, or in the reviewCommandUsers setting`,
+        );
       }
     }
 
@@ -240,9 +248,7 @@ export class ReviewService {
 
     const sha = pr.head.sha;
     const active = deps.store.active({ repo, pr: pr.number });
-    if (active.some((review) => review.sha === sha)) {
-      return { status: "skipped", reason: "this commit is already being reviewed" };
-    }
+    if (active.some((review) => review.sha === sha)) return skip("this commit is already being reviewed");
     for (const stale of active) await this.supersede(stale);
 
     const checkRunId = await github.createCheckRun(repo, {
@@ -378,6 +384,23 @@ export class ReviewService {
       const reason = errorMessage(error);
       await this.fail(review.id, `Approving after ${args.approver}'s approval failed: ${reason}`);
       return { status: "failed", reviewId: review.id, reason };
+    }
+  }
+
+  private async explainRefusal(
+    github: GitHubClient,
+    repo: string,
+    number: number,
+    commenter: string | undefined,
+    reason: string,
+  ): Promise<void> {
+    const mention = commenter ? `@${commenter} ` : "";
+    try {
+      await github.createIssueComment(repo, number, `${mention}\`/review\` did not run: ${reason}.`);
+    } catch (error) {
+      this.deps.log.warn(
+        `${repo}#${number}: could not explain the skipped /review: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 

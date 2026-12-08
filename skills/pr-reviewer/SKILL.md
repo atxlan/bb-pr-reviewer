@@ -46,8 +46,10 @@ Finished reviewer threads are archived, not deleted.
 - The rubric and rulebook are read from the target repository's default
   branch. A missing rubric fails the check.
 - A failed, timed-out or errored review fails the check; it never passes by
-  default. Rerun it with a `/review` comment (pull request author or a
-  CODEOWNERS user only) or with `bb pr-reviewer review`.
+  default. Rerun it with a `/review` comment (pull request author, a
+  CODEOWNERS user, or a `reviewCommandUsers` user only) or with
+  `bb pr-reviewer review`. A `/review` that does not run gets a reply on the
+  pull request with the reason, and the plugin log records it too.
 
 ## Settings
 
@@ -66,6 +68,7 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `threadIndexChars`, `threadBodyChars`, `threadCommentChars` | Prompt character budgets for existing review threads: the one-line-per-thread index (default 12,000), the full thread text (default 20,000), and any one comment in it (default 1,500). The index lists every thread unless it overflows, then drops the oldest resolved entries first. See "Existing review threads" in the spec. |
 | `checkName` | Check run name; the target repository's ruleset must require the same name. |
 | `timeoutMinutes` | Minutes before an unfinished review fails (5-240). |
+| `reviewCommandUsers` | Comma-separated GitHub usernames who may comment `/review`, in addition to the pull request's author and individual CODEOWNERS users. A refused `/review` gets a reply on the pull request with the reason. |
 | `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |
 | `maxReviewRounds` | Reviews in a row that must request changes before `humanReviewers` are asked (1-20, default 3). An approval resets the count; humans are asked once per pull request. |
 | `stopAtRoundLimit` | Stop reviewing pushes once `maxReviewRounds` reviews in a row requested changes, so agents answering each review with another push do not loop. The last review says so. `/review` still runs; an approval resumes push reviews. Default off. |

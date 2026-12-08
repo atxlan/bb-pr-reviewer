@@ -12,7 +12,7 @@ The design is in [SPEC.md](SPEC.md). Day-to-day operation is in [skills/pr-revie
 4. It fetches the head commit with an App installation token, creates a detached git worktree at that commit, and starts a bb thread there. The prompt carries the rubric and rulebook from the default branch, and the pull request's existing review threads: an index of every thread, then as much full text as fits, so the reviewer does not re-file a finding that already has a thread.
 5. The thread calls the `submit_pr_review` tool with scores and findings. The plugin validates them, computes the verdict, posts a pull request review with inline comments, and completes the check on the same commit.
 
-A `/review` comment from the pull request author or a CODEOWNERS user reruns the review on the current head.
+A `/review` comment from the pull request author, a CODEOWNERS user, or a user in the `reviewCommandUsers` setting reruns the review on the current head. A `/review` that does not run gets a reply on the pull request saying why.
 
 When a person with write access approves the current head, the bot stops any review still running, approves too, and passes the check. Turn this off with `bb plugin config pr-reviewer set mirrorHumanApproval false`.
 

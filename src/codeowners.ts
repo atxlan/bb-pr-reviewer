@@ -28,13 +28,21 @@ export function parseCodeownersUsers(text: string): Set<string> {
   return users;
 }
 
+/**
+ * Whether a commenter may run `/review`: the pull request author, a code
+ * owner, or a user in the `reviewCommandUsers` setting. Both sets hold
+ * lowercased logins.
+ */
 export function mayTriggerReview(args: {
   commenter: string;
   prAuthor: string;
   codeowners: ReadonlySet<string>;
+  allowed: ReadonlySet<string>;
 }): boolean {
   const commenter = args.commenter.toLowerCase();
   return (
-    commenter === args.prAuthor.toLowerCase() || args.codeowners.has(commenter)
+    commenter === args.prAuthor.toLowerCase() ||
+    args.codeowners.has(commenter) ||
+    args.allowed.has(commenter)
   );
 }

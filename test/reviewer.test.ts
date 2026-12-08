@@ -60,6 +60,7 @@ function setup() {
     permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
   const requestedReviewers: string[] = [];
+  const issueComments: string[] = [];
   const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
   const reviews: Array<{ event: string; body: string; comments: unknown[]; commitId: string }> = [];
   const github: GitHubClient = {
@@ -92,6 +93,7 @@ function setup() {
       }
       requestedReviewers.push(login);
     },
+    createIssueComment: async (_repo, _number, body) => void issueComments.push(body),
     collaboratorPermission: async (_repo, login) => state.permissions.get(login) ?? "none",
     installationToken: async () => "token",
   };
@@ -138,6 +140,7 @@ function setup() {
     timeoutMs: 45 * 60_000,
     permissionMode: "auto",
     archiveThreads: true,
+    reviewCommandUsers: [],
     humanReviewers: [],
     maxRounds: 2,
     stopAtRoundLimit: false,
@@ -161,6 +164,7 @@ function setup() {
     state,
     settings,
     requestedReviewers,
+    issueComments,
     checks,
     reviews,
     gitCalls,
@@ -293,12 +297,35 @@ describe("ReviewService", () => {
     expect(t.checks).toHaveLength(0);
   });
 
-  it("lets only the author and code owners run /review", async () => {
-    const command = (commenter: string) =>
-      t.service.requestReview({ repo: "o/r", number: 7, trigger: "command", commenter });
+  const command = (commenter: string) =>
+    t.service.requestReview({ repo: "o/r", number: 7, trigger: "command", commenter });
+
+  it("lets only the author, code owners and reviewCommandUsers run /review", async () => {
     expect(await command("stranger")).toMatchObject({ status: "skipped" });
     expect(t.checks).toHaveLength(0);
     expect(await command("Owner")).toMatchObject({ status: "started" });
+  });
+
+  it("lets a user in reviewCommandUsers run /review without being a code owner", async () => {
+    t.state.files.delete(".github/CODEOWNERS");
+    t.settings.reviewCommandUsers = ["MRooney"];
+    expect(await command("mrooney")).toMatchObject({ status: "started" });
+    expect(t.issueComments).toEqual([]);
+  });
+
+  it("says on the pull request why a /review did not run", async () => {
+    expect(await command("stranger")).toMatchObject({ status: "skipped" });
+    expect(t.issueComments).toHaveLength(1);
+    expect(t.issueComments[0]).toMatch(/^@stranger `\/review` did not run: stranger is not the author/);
+
+    expect(await command("owner")).toMatchObject({ status: "started" });
+    expect(await command("owner")).toMatchObject({ status: "skipped" });
+    expect(t.issueComments[1]).toContain("already being reviewed");
+
+    // Pushes skip silently, and so does an unconfigured repository.
+    expect(await push()).toMatchObject({ status: "skipped" });
+    await t.service.requestReview({ repo: "x/y", number: 1, trigger: "command", commenter: "owner" });
+    expect(t.issueComments).toHaveLength(2);
   });
 
   it("fails the check when the rubric is missing from the default branch", async () => {

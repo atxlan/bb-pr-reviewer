@@ -38,7 +38,7 @@ A result is only ever posted for the SHA it was computed on. If the head has mov
 
 The bot does not respond to replies on its findings. To have it reconsider, someone comments `/review` on the PR. That reruns the whole review on the current head, and the prompt includes the existing review threads so disputes are taken into account.
 
-Only the PR author and the users listed in the target repo's `CODEOWNERS` may trigger it. A `/review` from anyone else is ignored.
+Only the PR author, the users listed in the target repo's `CODEOWNERS`, and the users in the `reviewCommandUsers` setting may trigger it. When a `/review` does not run (the commenter is not allowed, the PR is closed or from a fork, or the head is already being reviewed), the bot replies on the PR with the reason and mentions the commenter. A `/review` in a repository missing from the `repos` setting gets no reply.
 
 ### Existing review threads
 

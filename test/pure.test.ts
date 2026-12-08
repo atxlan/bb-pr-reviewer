@@ -17,10 +17,12 @@ describe("codeowners", () => {
     expect([...owners].sort()).toEqual(["andyshinn", "mrooney"]);
   });
 
-  it("allows the author and code owners only", () => {
-    expect(mayTriggerReview({ commenter: "Author", prAuthor: "author", codeowners: owners })).toBe(true);
-    expect(mayTriggerReview({ commenter: "MRooney", prAuthor: "x", codeowners: owners })).toBe(true);
-    expect(mayTriggerReview({ commenter: "stranger", prAuthor: "x", codeowners: owners })).toBe(false);
+  it("allows the author, code owners and allowed users only", () => {
+    const allowed = new Set(["timothyfitz"]);
+    expect(mayTriggerReview({ commenter: "Author", prAuthor: "author", codeowners: owners, allowed })).toBe(true);
+    expect(mayTriggerReview({ commenter: "MRooney", prAuthor: "x", codeowners: owners, allowed })).toBe(true);
+    expect(mayTriggerReview({ commenter: "TimothyFitz", prAuthor: "x", codeowners: owners, allowed })).toBe(true);
+    expect(mayTriggerReview({ commenter: "stranger", prAuthor: "x", codeowners: owners, allowed })).toBe(false);
   });
 });
 

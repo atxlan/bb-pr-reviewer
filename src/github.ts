@@ -521,6 +521,11 @@ export class GitHubApp {
     }
   }
 
+  /** Post a comment on a pull request's conversation. Needs Pull requests (write). */
+  async createIssueComment(fullName: string, number: number, body: string): Promise<void> {
+    await this.request(fullName, "POST", `${this.repoPath(fullName)}/issues/${number}/comments`, { body });
+  }
+
   /** Ask a user to review a pull request. Fails for the author and for non-collaborators. */
   async requestReviewer(fullName: string, number: number, login: string): Promise<void> {
     await this.request(

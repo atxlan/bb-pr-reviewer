@@ -156,6 +156,14 @@ export default async function plugin(bb: BbPluginApi) {
       experimental_schema: z.number().int().min(5).max(240),
       default: 45,
     },
+    reviewCommandUsers: {
+      type: "string",
+      label: "GitHub usernames who may comment /review, besides the author and CODEOWNERS (comma-separated)",
+      experimental_schema: z
+        .string()
+        .refine((value) => isValid(() => parseLogins(value)), "Must be a comma-separated list of GitHub usernames"),
+      default: "",
+    },
     humanReviewers: {
       type: "string",
       label: "GitHub usernames to request a review from at the round limit (comma-separated; empty for none)",
@@ -217,6 +225,7 @@ export default async function plugin(bb: BbPluginApi) {
       timeoutMs: s.timeoutMinutes * 60_000,
       permissionMode: s.permissionMode as ResolvedSettings["permissionMode"],
       archiveThreads: s.archiveThreads,
+      reviewCommandUsers: parseLogins(s.reviewCommandUsers),
       humanReviewers: parseLogins(s.humanReviewers),
       maxRounds: s.maxReviewRounds,
       stopAtRoundLimit: s.stopAtRoundLimit,
