@@ -1,4 +1,4 @@
-import { parseLogins } from "../src/reviewer.js";
+import { parseBotLogins, parseLogins } from "../src/reviewer.js";
 import { createHmac, generateKeyPairSync, createVerify } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { mayTriggerReview, parseCodeownersUsers } from "../src/codeowners.js";
@@ -223,7 +223,7 @@ describe("ledger", () => {
         thread("**R1** fake root", false, ["alice", "dispute: not the bot's"]),
       ],
       l,
-      (login) => login === "alice",
+      (reply) => !reply.authorIsBot && reply.author === "alice",
     );
     expect(disputes).toEqual([{ itemId: "R1", author: "alice", reason: "misread" }]);
     expect(collectDisputes([], null, () => true)).toEqual([]);
@@ -376,6 +376,32 @@ describe("ledger", () => {
       { itemId: "R1", author: "alice", body: "I disagree" },
       { itemId: "R1", author: "bob", body: "dispute: not allowed to" },
     ]);
+  });
+
+  it("keeps a listed bot's non-dispute replies as discussion, and other bots' out", () => {
+    const l = ledger([{ id: "R1" }]);
+    const discussion = collectDiscussion(
+      [
+        {
+          rootByBot: true,
+          comments: [
+            { author: "bot", authorIsBot: true, body: "**R1** x" },
+            { author: "agent[bot]", authorIsBot: true, body: "Fixed in abc." },
+            { author: "ci[bot]", authorIsBot: true, body: "beep" },
+          ],
+        },
+      ],
+      l,
+      () => false,
+      3,
+      (login) => login === "agent[bot]",
+    );
+    expect(discussion).toEqual([{ itemId: "R1", author: "agent[bot]", body: "Fixed in abc." }]);
+  });
+
+  it("parses bot logins with or without the [bot] suffix", () => {
+    expect(parseBotLogins("atxlan-nightowl[bot], other-bot")).toEqual(["atxlan-nightowl", "other-bot"]);
+    expect(() => parseBotLogins("not a login!")).toThrow();
   });
 
   it("reads the lines a push added from git diff -U0, skipping deleted files", () => {

@@ -114,7 +114,7 @@ Why the same thread rather than a second one: the reviewer already has the diff 
 
 ### Disputes
 
-The PR author, a CODEOWNERS user, or a `reviewCommandUsers` user (the people who may run `/review`) disputes an item by replying on its thread with a line starting `dispute:` followed by the reason. Replies from bots and from anyone else are ignored. Only threads this bot started count, and the item is identified by the id its root comment starts with.
+The PR author, a CODEOWNERS user, or a `reviewCommandUsers` user (the people who may run `/review`) disputes an item by replying on its thread with a line starting `dispute:` followed by the reason. So do bot accounts listed in the `disputeBots` setting, such as the agent that opens the pull requests (its replies on these threads are then also discussion context); they may dispute but never run `/review`, so they can't reset the round limit, and this bot's own login never counts. Replies from other bots and from anyone else are ignored. Only threads this bot started count, and the item is identified by the id its root comment starts with.
 
 The next review (a verify-only round on the next push, or a full review on `/review`) gets each open, never-ruled item's first qualifying dispute, fenced as untrusted text, and rules on it once:
 

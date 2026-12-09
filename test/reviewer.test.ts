@@ -182,6 +182,7 @@ function setup() {
     permissionMode: "auto",
     archiveThreads: true,
     reviewCommandUsers: [],
+    disputeBots: [],
     humanReviewers: [],
     maxRounds: 2,
     stopAtRoundLimit: false,
@@ -840,6 +841,28 @@ describe("ReviewService", () => {
         await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "Unchanged." }] }));
         expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-dropped");
         expect(t.reviews[1]!.event).toBe("APPROVE");
+      });
+
+      it("counts a dispute from a listed bot, but not from other bots or from itself", async () => {
+        t.settings.disputeBots = ["agent-bot", "bb-review"];
+        await start();
+        t.state.threads = [
+          botThread("R1", [
+            { author: "ci[bot]", authorIsBot: true, body: "dispute: misread" },
+            { author: "bb-review[bot]", authorIsBot: true, body: "dispute: misread" },
+            { author: "agent-bot[bot]", authorIsBot: true, body: "dispute: misread, see a.cs:2" },
+          ]),
+        ];
+        await pushAt(SHA2);
+        expect(t.store.get(2)!.disputed).toEqual(["R1"]);
+        expect(t.spawned[1]!.prompt).toContain("R1 disputed by agent-bot[bot]:\nmisread, see a.cs:2");
+      });
+
+      it("ignores a bot's dispute when no bot is listed", async () => {
+        await start();
+        disputeOn([{ author: "agent-bot[bot]", authorIsBot: true, body: "dispute: misread" }]);
+        await pushAt(SHA2);
+        expect(t.store.get(2)!.disputed).toEqual([]);
       });
 
       it("keeps an upheld item open and never rules on it again", async () => {

@@ -97,7 +97,7 @@ export interface Dispute {
 export function collectDisputes(
   threads: readonly DisputeThread[],
   ledger: Ledger | null,
-  mayDispute: (login: string) => boolean,
+  mayDispute: (reply: { author: string; authorIsBot: boolean }) => boolean,
 ): Dispute[] {
   if (ledger === null) return [];
   const open = new Set(ledger.items.filter((item) => item.status === "open").map((item) => item.id));
@@ -108,7 +108,7 @@ export function collectDisputes(
     const itemId = parseItemId(root.body);
     if (itemId === null || !open.has(itemId) || disputes.has(itemId)) continue;
     for (const reply of replies) {
-      if (reply.authorIsBot || !mayDispute(reply.author)) continue;
+      if (!mayDispute(reply)) continue;
       const reason = parseDispute(reply.body);
       if (reason === null) continue;
       disputes.set(itemId, { itemId, author: reply.author, reason });
@@ -132,8 +132,9 @@ export interface Discussion {
 export function collectDiscussion(
   threads: readonly DisputeThread[],
   ledger: Ledger | null,
-  isDispute: (reply: { author: string; body: string }) => boolean,
+  isDispute: (reply: { author: string; authorIsBot: boolean; body: string }) => boolean,
   perItem = 3,
+  botMayDispute: (login: string) => boolean = () => false,
 ): Discussion[] {
   if (ledger === null) return [];
   const open = new Set(ledger.items.filter(isOpen).map((item) => item.id));
@@ -143,7 +144,10 @@ export function collectDiscussion(
     if (!thread.rootByBot || root === undefined) continue;
     const itemId = parseItemId(root.body);
     if (itemId === null || !open.has(itemId)) continue;
-    const discussion = replies.filter((reply) => !reply.authorIsBot && !isDispute(reply));
+    // Other bots' replies (CI, linters) are noise; a bot allowed to dispute is a participant.
+    const discussion = replies.filter(
+      (reply) => (!reply.authorIsBot || botMayDispute(reply.author)) && !isDispute(reply),
+    );
     for (const reply of discussion.slice(-perItem)) {
       result.push({ itemId, author: reply.author, body: reply.body });
     }

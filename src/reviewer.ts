@@ -72,6 +72,12 @@ export interface ResolvedSettings {
   archiveThreads: boolean;
   /** GitHub logins allowed to run `/review` besides the author and code owners. */
   reviewCommandUsers: string[];
+  /**
+   * Bot logins (without `[bot]`) whose `dispute:` replies count, e.g. the agent that authors the
+   * pull requests. They may dispute only: bots never run `/review`, so they can't reset the round
+   * limit, and this bot's own login never counts.
+   */
+  disputeBots: string[];
   /** GitHub logins asked to review once the round limit is reached. Empty turns it off. */
   humanReviewers: string[];
   /**
@@ -84,6 +90,11 @@ export interface ResolvedSettings {
   stopAtRoundLimit: boolean;
   /** Approve and pass the check when a person with write access approves the head commit. */
   mirrorHumanApproval: boolean;
+}
+
+/** Bot logins for `disputeBots`: GitHub usernames, with or without the `[bot]` suffix. */
+export function parseBotLogins(value: string): string[] {
+  return parseLogins(value.replace(/\[bot\]/gi, ""));
 }
 
 /** Parse a comma- or whitespace-separated list of GitHub logins; throws on an invalid one. */
@@ -550,14 +561,21 @@ export class ReviewService {
     if (ledger?.items.some((item) => item.status === "open" || item.status === "disputed-upheld") === true) {
       const codeowners = await this.codeowners(github, repo, defaultBranch);
       const allowed = new Set(settings.reviewCommandUsers.map((login) => login.toLowerCase()));
-      const mayDispute = (login: string) =>
-        mayTriggerReview({ commenter: login, prAuthor: pr.user.login, codeowners, allowed });
+      const ownBot = (await github.appSlug()).toLowerCase();
+      const disputeBots = new Set(settings.disputeBots.map((login) => login.toLowerCase()).filter((login) => login !== ownBot));
+      const botMayDispute = (login: string) => disputeBots.has(login.toLowerCase().replace(/\[bot\]$/, ""));
+      const mayDispute = (reply: { author: string; authorIsBot: boolean }) =>
+        reply.authorIsBot
+          ? botMayDispute(reply.author)
+          : mayTriggerReview({ commenter: reply.author, prAuthor: pr.user.login, codeowners, allowed });
       const disputeThreads = rawThreads.map((thread, index) => ({ rootByBot: threads[index]!.rootByBot, comments: thread.comments }));
       disputes = collectDisputes(disputeThreads, ledger, mayDispute);
       discussion = collectDiscussion(
         disputeThreads,
         ledger,
-        (reply) => mayDispute(reply.author) && parseDispute(reply.body) !== null,
+        (reply) => mayDispute(reply) && parseDispute(reply.body) !== null,
+        undefined,
+        botMayDispute,
       );
     }
     // The first ledger-backed review must account for this bot's open findings from before the ledger.

@@ -16,6 +16,7 @@ import { realGit } from "./src/git.js";
 import { GitHubApp, parsePrivateKey, splitRepo } from "./src/github.js";
 import { DEFAULT_THREAD_BUDGETS, SKEPTIC_TOOL, SUBMIT_TOOL } from "./src/prompt.js";
 import {
+  parseBotLogins,
   parseLogins,
   ReviewService,
   type ResolvedSettings,
@@ -164,6 +165,14 @@ export default async function plugin(bb: BbPluginApi) {
         .refine((value) => isValid(() => parseLogins(value)), "Must be a comma-separated list of GitHub usernames"),
       default: "",
     },
+    disputeBots: {
+      type: "string",
+      label: "Bot accounts whose `dispute:` replies count, e.g. the agent that opens the pull requests (comma-separated, `[bot]` optional). They can't run /review.",
+      experimental_schema: z
+        .string()
+        .refine((value) => isValid(() => parseBotLogins(value)), "Must be a comma-separated list of GitHub bot usernames"),
+      default: "",
+    },
     humanReviewers: {
       type: "string",
       label: "GitHub usernames to request a review from at the round limit (comma-separated; empty for none)",
@@ -226,6 +235,7 @@ export default async function plugin(bb: BbPluginApi) {
       permissionMode: s.permissionMode as ResolvedSettings["permissionMode"],
       archiveThreads: s.archiveThreads,
       reviewCommandUsers: parseLogins(s.reviewCommandUsers),
+      disputeBots: parseBotLogins(s.disputeBots),
       humanReviewers: parseLogins(s.humanReviewers),
       maxRounds: s.maxReviewRounds,
       stopAtRoundLimit: s.stopAtRoundLimit,

@@ -60,7 +60,7 @@ Finished reviewer threads are archived, not deleted.
   while a high or medium item is open. Lows never block; the three rubric
   scores are informational.
 - A dispute is a reply on a finding's thread with a line starting `dispute:`,
-  from the author, a CODEOWNERS user, or a `reviewCommandUsers` user. The next
+  from the author, a CODEOWNERS user, a `reviewCommandUsers` user, or a `disputeBots` bot. The next
   review rules on it once: upheld, dropped (never raised again), or tie (high
   and medium stay, low goes). A reply without the prefix is discussion only.
 - After `maxReviewRounds` change requests in a row (the full review plus the
@@ -97,6 +97,7 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `checkName` | Check run name; the target repository's ruleset must require the same name. |
 | `timeoutMinutes` | Minutes before an unfinished review fails (5-240). |
 | `reviewCommandUsers` | Comma-separated GitHub usernames who may comment `/review`, in addition to the pull request's author and individual CODEOWNERS users. A refused `/review` gets a reply on the pull request with the reason. |
+| `disputeBots` | Comma-separated bot usernames (`[bot]` optional) whose `dispute:` replies count, e.g. the agent that opens the pull requests. They can't run `/review`, so they can't reset the round limit; this bot's own login never counts. Default empty. |
 | `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |
 | `maxReviewRounds` | The round limit: reviews in a row that request changes (default 3: the full review plus two verify-only rounds) before the pull request is labelled `needs-human` and `humanReviewers` are asked (1-20). An approval or an accepted `/review` resets the count; humans are asked once per pull request. |
 | `stopAtRoundLimit` | Stop reviewing pushes at the round limit, so agents answering each review with another push do not loop. The last review says so. A `/review` or a human approval resumes push reviews and removes the label. Default on. |
