@@ -11,7 +11,7 @@ import {
 } from "../src/reviewer.js";
 import { DEFAULT_THREAD_BUDGETS } from "../src/prompt.js";
 import { MIGRATIONS, ReviewStore } from "../src/store.js";
-import { submissionSchema } from "../src/verdict.js";
+import { submissionSchema, type Submission } from "../src/verdict.js";
 
 const SHA1 = "1".repeat(40);
 const SHA2 = "2".repeat(40);
@@ -27,9 +27,17 @@ const approve = submissionSchema.parse({
   },
   findings: [
     { severity: "low", rule: "Style / naming", title: "Name", body: "Rename.", path: "a.cs", line: 2 },
-    { severity: "medium", rule: "Perf / alloc", title: "Alloc", body: "Allocates.", path: "a.cs", line: 99 },
+    { severity: "low", rule: "Perf / alloc", title: "Alloc", body: "Allocates.", path: "a.cs", line: 99 },
   ],
 });
+
+const failing = submissionSchema.parse({
+  ...approve,
+  findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing.", path: "a.cs", line: 2 }],
+});
+
+/** Approves once the high finding from `failing` (R1) is fixed. */
+const pass = submissionSchema.parse({ ...approve, items: [{ id: "R1", status: "fixed" }] });
 
 function setup() {
   let now = 1_000_000;
@@ -57,6 +65,14 @@ function setup() {
     rejectInline: false,
     notCollaborators: [] as string[],
     threads: [] as ReviewThread[],
+    /** Whether the ledger's reviewed commit is in the new head's history. */
+    ancestor: true,
+    fetchFails: [] as string[],
+    /** `git diff -U0 <reviewed>..<head>`: by default the push adds a.cs line 2. */
+    pushDiff: "diff --git a/a.cs b/a.cs\n--- a/a.cs\n+++ b/a.cs\n@@ -2,0 +2 @@\n+b\n",
+    labels: new Set<string>(),
+    failReview: false,
+    diffFails: false,
     permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
   const requestedReviewers: string[] = [];
@@ -81,6 +97,7 @@ function setup() {
       check.title = args.output.title;
     },
     createReview: async (_repo, _number, args) => {
+      if (state.failReview) throw new GitHubApiError(502, "POST", "/reviews", "Bad gateway");
       if (state.rejectInline && args.comments.length > 0) {
         throw new GitHubApiError(422, "POST", "/reviews", "Line could not be resolved");
       }
@@ -93,6 +110,8 @@ function setup() {
       }
       requestedReviewers.push(login);
     },
+    addLabel: async (_repo, _number, label) => void state.labels.add(label),
+    removeLabel: async (_repo, _number, label) => void state.labels.delete(label),
     createIssueComment: async (_repo, _number, body) => void issueComments.push(body),
     collaboratorPermission: async (_repo, login) => state.permissions.get(login) ?? "none",
     installationToken: async () => "token",
@@ -100,10 +119,20 @@ function setup() {
 
   const gitCalls: string[] = [];
   const git: GitRunner = {
-    fetchCommits: async (_path, _token, shas) => void gitCalls.push(`fetch ${shas.join(",")}`),
+    fetchCommits: async (_path, _token, shas) => {
+      if (shas.some((sha) => state.fetchFails.includes(sha))) throw new Error("not our ref");
+      gitCalls.push(`fetch ${shas.join(",")}`);
+    },
     addWorktree: async (_path, worktree) => void gitCalls.push(`add ${worktree}`),
     removeWorktree: async (_path, worktree) => void gitCalls.push(`remove ${worktree}`),
     mergeBase: async () => BASE,
+    // A commit that cannot be fetched is not in the checkout either.
+    isAncestor: async (_path, ancestor) => state.ancestor && !state.fetchFails.includes(ancestor),
+    diff: async (_path, from, to) => {
+      gitCalls.push(`diff ${from}..${to}`);
+      if (state.diffFails) throw new Error("git diff failed");
+      return state.pushDiff;
+    },
   };
 
   const threadLog: string[] = [];
@@ -158,8 +187,23 @@ function setup() {
     log: { info() {}, warn() {}, error() {} },
     now: () => now,
   });
+  /**
+   * Submit a result as the reviewer would: a full review with findings is a
+   * draft, so run the skeptic pass with `dismiss` (finding numbers) after it.
+   */
+  const finish = async (threadId: string, submission: Submission, dismiss: number[] = []) => {
+    const first = await service.submit(threadId, submission);
+    if (first.ok && first.message.startsWith("Draft recorded")) {
+      return service.submitSkeptic(threadId, {
+        dismissals: dismiss.map((finding) => ({ finding, reason: "misread" as const, explanation: "Not so." })),
+      });
+    }
+    return first;
+  };
   return {
     service,
+    finish,
+    db,
     store,
     state,
     settings,
@@ -194,7 +238,7 @@ describe("ReviewService", () => {
     expect(t.spawned[0]!.prompt).toContain("RUBRIC");
     expect(t.gitCalls[0]).toBe(`fetch ${SHA1},${BASE}`);
 
-    expect(await t.service.submit("thr_1", approve)).toMatchObject({ ok: true });
+    expect(await t.finish("thr_1", approve)).toMatchObject({ ok: true });
     expect(t.reviews).toHaveLength(1);
     expect(t.reviews[0]).toMatchObject({ event: "APPROVE", commitId: SHA1 });
     // The line inside the diff is inline; the one outside goes to the body.
@@ -242,11 +286,7 @@ describe("ReviewService", () => {
 
   it("fails the check when the result requests changes", async () => {
     await push();
-    const failing = submissionSchema.parse({
-      ...approve,
-      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
-    });
-    await t.service.submit("thr_1", failing);
+    await t.finish("thr_1", failing);
     expect(t.reviews[0]!.event).toBe("REQUEST_CHANGES");
     expect(t.checks[0]!.conclusion).toBe("failure");
   });
@@ -254,15 +294,16 @@ describe("ReviewService", () => {
   it("accepts a result only once and only from a review thread", async () => {
     await push();
     expect(await t.service.submit("thr_other", approve)).toMatchObject({ ok: false });
-    await t.service.submit("thr_1", approve);
+    await t.finish("thr_1", approve);
     expect(await t.service.submit("thr_1", approve)).toMatchObject({ ok: false });
+    expect(await t.service.submitSkeptic("thr_1", { dismissals: [] })).toMatchObject({ ok: false });
     expect(t.reviews).toHaveLength(1);
   });
 
   it("drops a result when the head moved", async () => {
     await push();
     t.state.pr.head.sha = SHA2;
-    await t.service.submit("thr_1", approve);
+    await t.finish("thr_1", approve);
     expect(t.reviews).toHaveLength(0);
     expect(t.checks[0]!.conclusion).toBe("cancelled");
     expect(t.store.get(1)!.status).toBe("dropped");
@@ -338,7 +379,7 @@ describe("ReviewService", () => {
   it("moves findings into the body when GitHub rejects inline comments", async () => {
     await push();
     t.state.rejectInline = true;
-    await t.service.submit("thr_1", approve);
+    await t.finish("thr_1", approve);
     expect(t.reviews[0]!.comments).toEqual([]);
     expect(t.reviews[0]!.body).toContain("Name");
     expect(t.checks[0]!.conclusion).toBe("success");
@@ -382,16 +423,12 @@ describe("ReviewService", () => {
   });
 
   describe("human reviewers at the round limit", () => {
-    const failing = submissionSchema.parse({
-      ...approve,
-      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
-    });
     let round = 0;
     const run = async (submission: typeof approve) => {
       round += 1;
       t.state.pr.head.sha = String(round).repeat(40);
       await push();
-      await t.service.submit(`thr_${round}`, submission);
+      await t.finish(`thr_${round}`, submission);
     };
     beforeEach(() => {
       round = 0;
@@ -414,25 +451,27 @@ describe("ReviewService", () => {
       expect(t.requestedReviewers).toEqual(["alice", "bob"]);
       expect(t.reviews[2]!.body).not.toContain("Human review needed");
       // The bot keeps reviewing, so a later approval still passes the check.
-      await run(approve);
+      await run(pass);
       expect(t.checks[3]!.conclusion).toBe("success");
     });
 
     it("restarts the count after an approval", async () => {
       await run(failing);
-      await run(approve);
+      await run(pass);
       await run(failing);
       expect(t.requestedReviewers).toEqual([]);
       await run(failing);
       expect(t.requestedReviewers).toEqual(["alice", "bob"]);
     });
 
-    it("does nothing when no reviewers are configured", async () => {
+    it("still labels the pull request when no reviewers are configured", async () => {
       t.settings.humanReviewers = [];
       await run(failing);
       await run(failing);
       expect(t.requestedReviewers).toEqual([]);
-      expect(t.reviews[1]!.body).not.toContain("Human review needed");
+      expect(t.reviews[1]!.body).toContain("Labelled `needs-human`");
+      expect(t.reviews[1]!.body).not.toContain("Requested a review");
+      expect(t.state.labels.has("needs-human")).toBe(true);
     });
 
     it("reports a refused request and tries again next round if nobody was asked", async () => {
@@ -451,10 +490,6 @@ describe("ReviewService", () => {
   });
 
   describe("stopping at the round limit", () => {
-    const failing = submissionSchema.parse({
-      ...approve,
-      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
-    });
     let round = 0;
     const nextHead = () => {
       round += 1;
@@ -463,7 +498,7 @@ describe("ReviewService", () => {
     const run = async (submission: typeof approve) => {
       nextHead();
       const outcome = await push();
-      if (outcome.status === "started") await t.service.submit(outcome.threadId, submission);
+      if (outcome.status === "started") await t.finish(outcome.threadId, submission);
       return outcome;
     };
     beforeEach(() => {
@@ -494,7 +529,7 @@ describe("ReviewService", () => {
         commenter: t.state.pr.user.login,
       });
       expect(command.status).toBe("started");
-      if (command.status === "started") await t.service.submit(command.threadId, approve);
+      if (command.status === "started") await t.finish(command.threadId, pass);
       expect(t.reviews[2]!.event).toBe("APPROVE");
 
       expect((await run(failing)).status).toBe("started");
@@ -512,14 +547,10 @@ describe("ReviewService", () => {
   describe("mirroring a human approval", () => {
     const approveBy = (approver: string, sha = t.state.pr.head.sha) =>
       t.service.mirrorApproval({ repo: "o/r", number: 7, sha, approver });
-    const failing = submissionSchema.parse({
-      ...approve,
-      findings: [{ severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing." }],
-    });
 
     it("approves and passes the check when a writer approves the head", async () => {
       await push();
-      await t.service.submit("thr_1", failing);
+      await t.finish("thr_1", failing);
       expect(t.checks[0]).toMatchObject({ conclusion: "failure" });
 
       expect(await approveBy("owner")).toMatchObject({ status: "approved" });
@@ -561,13 +592,395 @@ describe("ReviewService", () => {
       for (const sha of [SHA1, SHA2]) {
         t.state.pr.head.sha = sha;
         const outcome = await push();
-        if (outcome.status === "started") await t.service.submit(outcome.threadId, failing);
+        if (outcome.status === "started") await t.finish(outcome.threadId, failing);
       }
       t.state.pr.head.sha = "3".repeat(40);
       expect((await push()).status).toBe("skipped");
+      expect(t.state.labels.has("needs-human")).toBe(true);
       expect(await approveBy("owner")).toMatchObject({ status: "approved" });
+      expect(t.state.labels.has("needs-human")).toBe(false);
       t.state.pr.head.sha = "4".repeat(40);
       expect((await push()).status).toBe("started");
+    });
+  });
+
+  describe("converging review", () => {
+    const SHA3 = "3".repeat(40);
+    const SHA4 = "4".repeat(40);
+    const medium = (overrides: Record<string, unknown> = {}) =>
+      submissionSchema.parse({
+        ...approve,
+        findings: [
+          { severity: "medium", rule: "Correctness / bug", title: "Off by one", body: "Loop ends early.", path: "a.cs", line: 2, ...overrides },
+        ],
+      });
+    const verifyResult = (extra: Partial<Submission>) => submissionSchema.parse({ summary: "Checked.", findings: [], ...extra });
+    const command = () => t.service.requestReview({ repo: "o/r", number: 7, trigger: "command", commenter: "author" });
+    const pushAt = async (sha: string) => {
+      t.state.pr.head.sha = sha;
+      return push();
+    };
+    const botThread = (id: string, replies: Array<{ author: string; body: string; authorIsBot?: boolean }>): ReviewThread => ({
+      path: "a.cs",
+      line: 2,
+      isResolved: false,
+      isOutdated: false,
+      comments: [
+        { author: "bb-review[bot]", authorIsBot: true, body: `**${id}** **[medium]** \`Correctness / bug\` **Off by one**\n\nLoop ends early.`, createdAt: "2026-01-01T00:00:00Z" },
+        ...replies.map((reply) => ({ authorIsBot: false, createdAt: "2026-01-02T00:00:00Z", ...reply })),
+      ],
+    });
+
+    it("chooses the mode by trigger: opened, /review and the CLI get full reviews, a push verifies", async () => {
+      await t.service.requestReview({ repo: "o/r", number: 7, trigger: "open" });
+      expect(t.store.get(1)!.mode).toBe("full");
+      await t.finish("thr_1", medium());
+      // The ledger now exists, so a push is verify-only.
+      await pushAt(SHA2);
+      expect(t.store.get(2)).toMatchObject({ mode: "verify", sinceSha: SHA1 });
+      await t.finish("thr_2", verifyResult({}));
+      t.state.pr.head.sha = SHA3;
+      await command();
+      expect(t.store.get(3)!.mode).toBe("full");
+      await t.finish("thr_3", pass);
+      t.state.pr.head.sha = SHA4;
+      await t.service.requestReview({ repo: "o/r", number: 7, trigger: "manual" });
+      expect(t.store.get(4)!.mode).toBe("full");
+    });
+
+    it("gives a first push with no ledger a full review", async () => {
+      await push();
+      expect(t.store.get(1)!.mode).toBe("full");
+      expect(t.spawned[0]!.prompt).toContain(`git diff ${BASE}...HEAD`);
+    });
+
+    it("falls back to a full review when the reviewed commit left the history or cannot be fetched", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      t.state.ancestor = false; // force-push or rebase
+      await pushAt(SHA2);
+      expect(t.store.get(2)!.mode).toBe("full");
+      await t.finish("thr_2", medium({ sameAs: "R1" }));
+      t.state.ancestor = true;
+      t.state.fetchFails = [SHA2];
+      await pushAt(SHA3);
+      expect(t.store.get(3)!.mode).toBe("full");
+    });
+
+    it("gives a verify round the ledger and the diff since the reviewed commit", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      await pushAt(SHA2);
+      const prompt = t.spawned[1]!.prompt;
+      expect(prompt).toContain("verify-only round");
+      expect(prompt).toContain(`git diff ${SHA1}..HEAD`);
+      expect(prompt).toMatch(/R1 \[medium\] \[open\] a\.cs:2 `Correctness \/ bug` Off by one/);
+      expect(prompt).toContain("one entry per open ledger item (R1)");
+      // A verify round does not re-read the review threads.
+      expect(prompt).not.toContain("## Existing review threads");
+    });
+
+    it("posts a full review only after the skeptic pass, without what it dismissed", async () => {
+      await push();
+      const two = submissionSchema.parse({
+        ...approve,
+        findings: [
+          { severity: "high", rule: "Netcode / authority", title: "Guard", body: "Missing.", path: "a.cs", line: 2 },
+          { severity: "medium", rule: "Correctness / late-join", title: "Late join", body: "Resync.", path: "a.cs", line: 2 },
+        ],
+      });
+      const draft = await t.service.submit("thr_1", two);
+      expect(draft).toMatchObject({ ok: true });
+      expect(draft.message).toContain("F2 [medium] a.cs:2");
+      expect(draft.message).toContain("submit_skeptic_pass");
+      expect(t.reviews).toHaveLength(0);
+      expect(await t.service.submit("thr_1", two)).toMatchObject({ ok: false });
+
+      await t.service.submitSkeptic("thr_1", {
+        dismissals: [{ finding: 2, reason: "do-not-flag", explanation: "late-join is on the Do not flag list." }],
+      });
+      expect(t.reviews).toHaveLength(1);
+      expect(t.reviews[0]!.comments).toHaveLength(1);
+      expect(t.reviews[0]!.body).toContain("1 draft finding(s) dismissed by the skeptic pass");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.title)).toEqual(["Guard"]);
+    });
+
+    it("requires scores in a full review and nudges a thread that stops before the skeptic pass", async () => {
+      await push();
+      const { scores: _scores, ...noScores } = approve;
+      expect(await t.service.submit("thr_1", noScores as Submission)).toMatchObject({ ok: false });
+      await t.service.submit("thr_1", approve);
+      await t.service.onThreadSettled("thr_1", "completed");
+      expect(t.threadLog[0]).toMatch(/^send thr_1 You ended your turn/);
+      expect(t.store.get(1)!.status).toBe("running");
+      await t.service.onThreadSettled("thr_1", "completed");
+      expect(t.store.get(1)!.status).toBe("failed");
+      expect(t.checks[0]!.conclusion).toBe("failure");
+    });
+
+    it("labels inline findings with stable item ids", async () => {
+      await push();
+      await t.finish("thr_1", failing);
+      expect(t.reviews[0]!.comments).toEqual([expect.objectContaining({ body: expect.stringMatching(/^\*\*R1\*\* \*\*\[high\]\*\*/) })]);
+      expect(t.reviews[0]!.body).toContain("| R1 | high | **open** | Guard (a.cs:2) |");
+      expect(t.reviews[0]!.body).toContain("dispute:");
+    });
+
+    it("blocks only on open high or medium items; lows never block", async () => {
+      await push();
+      await t.finish("thr_1", approve); // two lows
+      expect(t.checks[0]!.conclusion).toBe("success");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toHaveLength(2);
+
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ findings: medium().findings }));
+      expect(t.reviews[1]!.event).toBe("REQUEST_CHANGES");
+      expect(t.checks[1]).toMatchObject({ conclusion: "failure", title: expect.stringContaining("R3") });
+
+      await pushAt(SHA3);
+      await t.finish("thr_3", verifyResult({ items: [{ id: "R3", status: "fixed", note: "" }] }));
+      expect(t.reviews[2]!.event).toBe("APPROVE");
+      expect(t.checks[2]!.conclusion).toBe("success");
+    });
+
+    it("refuses new verify-round findings unless high or medium and on a line the push changed", async () => {
+      await push();
+      await t.finish("thr_1", approve);
+      await pushAt(SHA2);
+      await t.finish(
+        "thr_2",
+        verifyResult({
+          findings: [
+            { severity: "low", rule: "Style / naming", title: "Low in push", body: "x", path: "a.cs", line: 2 },
+            { severity: "high", rule: "Correctness / bug", title: "Outside push", body: "x", path: "a.cs", line: 3 },
+            { severity: "high", rule: "Correctness / bug", title: "No location", body: "x" },
+          ],
+        }),
+      );
+      expect(t.gitCalls).toContain(`diff ${SHA1}..${SHA2}`);
+      expect(t.reviews[1]!.event).toBe("APPROVE");
+      expect(t.reviews[1]!.comments).toEqual([]);
+      expect(t.reviews[1]!.body).toContain("3 new finding(s) were not added");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toHaveLength(2);
+
+      await pushAt(SHA3);
+      await t.finish("thr_3", verifyResult({ findings: medium().findings }));
+      expect(t.reviews[2]!.comments).toEqual([expect.objectContaining({ path: "a.cs", line: 2, body: expect.stringContaining("**R3**") })]);
+    });
+
+    it("does not accept a verify finding on a line only a merged-in base change touched", async () => {
+      await push();
+      await t.finish("thr_1", approve);
+      // The push only added lines to a file that is not part of the pull request.
+      t.state.pushDiff = "diff --git a/base.cs b/base.cs\n--- a/base.cs\n+++ b/base.cs\n@@ -0,0 +1 @@\n+x\n";
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ findings: medium({ path: "base.cs", line: 1 }).findings }));
+      expect(t.reviews[1]!.event).toBe("APPROVE");
+    });
+
+    describe("disputes", () => {
+      const disputeOn = (replies: Parameters<typeof botThread>[1]) => {
+        t.state.threads = [botThread("R1", replies)];
+      };
+      const start = async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        expect(t.checks[0]!.conclusion).toBe("failure");
+      };
+
+      it("rules on an author's dispute in the next verify round and drops the item", async () => {
+        await start();
+        disputeOn([{ author: "author", body: "dispute: this is unchanged code, the loop predates the PR" }]);
+        await pushAt(SHA2);
+        expect(t.store.get(2)!.disputed).toEqual(["R1"]);
+        expect(t.spawned[1]!.prompt).toContain("R1 disputed by author:\nthis is unchanged code");
+        await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "Unchanged." }] }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-dropped");
+        expect(t.reviews[1]!.event).toBe("APPROVE");
+      });
+
+      it("keeps an upheld item open and never rules on it again", async () => {
+        await start();
+        disputeOn([{ author: "author", body: "dispute: not worth it" }]);
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "upheld", reason: "Weak reason." }] }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-upheld");
+        expect(t.reviews[1]!.event).toBe("REQUEST_CHANGES");
+
+        disputeOn([{ author: "author", body: "dispute: not worth it" }, { author: "author", body: "dispute: misread, really" }]);
+        await pushAt(SHA3);
+        expect(t.store.get(3)!.disputed).toEqual([]);
+        expect(t.spawned[2]!.prompt).not.toContain("Disputes to rule on");
+        // A ruling the plugin did not ask for is ignored.
+        await t.finish("thr_3", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "Changed my mind." }] }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-upheld");
+      });
+
+      it("breaks a tie by keeping high or medium and dropping low", async () => {
+        await push();
+        await t.finish(
+          "thr_1",
+          submissionSchema.parse({
+            ...approve,
+            findings: [medium().findings[0], { severity: "low", rule: "Style / naming", title: "Name", body: "x", path: "a.cs", line: 2 }],
+          }),
+        );
+        t.state.threads = [
+          botThread("R1", [{ author: "author", body: "dispute: misread" }]),
+          botThread("R2", [{ author: "author", body: "dispute: misread" }]),
+        ];
+        await pushAt(SHA2);
+        await t.finish(
+          "thr_2",
+          verifyResult({
+            disputes: [
+              { id: "R1", ruling: "tie", reason: "Unclear." },
+              { id: "R2", ruling: "tie", reason: "Unclear." },
+            ],
+          }),
+        );
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.status)).toEqual([
+          "disputed-upheld",
+          "disputed-dropped",
+        ]);
+      });
+
+      it("ignores disputes from people who may not run /review and from bots", async () => {
+        await start();
+        disputeOn([
+          { author: "stranger", body: "dispute: misread" },
+          { author: "ci[bot]", body: "dispute: misread", authorIsBot: true },
+        ]);
+        await pushAt(SHA2);
+        expect(t.store.get(2)!.disputed).toEqual([]);
+        await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "x" }] }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("open");
+        expect(t.reviews[1]!.event).toBe("REQUEST_CHANGES");
+      });
+
+      it("never raises a dropped item again, even in a full review", async () => {
+        await start();
+        disputeOn([{ author: "owner", body: "Looks fine to me.\ndispute: duplicate of the base-branch fix" }]);
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "Duplicate." }] }));
+        t.state.pr.head.sha = SHA3;
+        await command();
+        expect(t.spawned[2]!.prompt).toContain("R1 [medium] [disputed-dropped]");
+        // The same finding again, by wording and by id.
+        await t.finish("thr_3", submissionSchema.parse({ ...approve, findings: [...medium().findings, ...medium({ title: "Reworded", sameAs: "R1" }).findings] }));
+        expect(t.reviews[2]!.event).toBe("APPROVE");
+        expect(t.reviews[2]!.comments).toEqual([]);
+        expect(t.reviews[2]!.body).toContain("2 finding(s) repeated an item already dropped");
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toHaveLength(1);
+      });
+    });
+
+    describe("the round limit", () => {
+      beforeEach(() => {
+        t.settings.maxRounds = 3;
+        t.settings.stopAtRoundLimit = true;
+      });
+      const stillOpen = verifyResult({ items: [{ id: "R1", status: "open", note: "Not yet." }] });
+
+      it("after two verify rounds with blocking items open, labels needs-human and stops push reviews", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        await pushAt(SHA2);
+        await t.finish("thr_2", stillOpen);
+        expect(t.state.labels.size).toBe(0);
+        await pushAt(SHA3);
+        await t.finish("thr_3", stillOpen);
+        expect(t.store.get(3)!.mode).toBe("verify");
+        expect(t.state.labels.has("needs-human")).toBe(true);
+        expect(t.reviews[2]!.body).toContain("Human review needed");
+        expect(t.reviews[2]!.body).toContain("Automatic reviews stopped");
+
+        expect(await pushAt(SHA4)).toMatchObject({ status: "skipped" });
+        expect(t.spawned).toHaveLength(3);
+      });
+
+      it("resets on an authorized /review, which removes the label and runs a full review", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        for (const sha of [SHA2, SHA3]) {
+          await pushAt(sha);
+          await t.finish(`thr_${sha === SHA2 ? 2 : 3}`, stillOpen);
+        }
+        t.state.pr.head.sha = SHA4;
+        expect(await command()).toMatchObject({ status: "started" });
+        expect(t.state.labels.has("needs-human")).toBe(false);
+        expect(t.store.get(4)!.mode).toBe("full");
+        await t.finish("thr_4", medium({ sameAs: "R1" }));
+        // A new streak: one round so far, so the next push is reviewed.
+        expect(t.store.consecutiveChangeRequests({ repo: "o/r", pr: 7 })).toBe(1);
+        expect(await pushAt("5".repeat(40))).toMatchObject({ status: "started" });
+      });
+
+      it("resets on a human approval", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        for (const [index, sha] of [SHA2, SHA3].entries()) {
+          await pushAt(sha);
+          await t.finish(`thr_${index + 2}`, stillOpen);
+        }
+        expect(await t.service.mirrorApproval({ repo: "o/r", number: 7, sha: SHA3, approver: "owner" })).toMatchObject({ status: "approved" });
+        expect(t.state.labels.has("needs-human")).toBe(false);
+        expect(await pushAt(SHA4)).toMatchObject({ status: "started" });
+      });
+    });
+
+    it("keeps the ledger across a restart", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      const restarted = new ReviewStore(t.db, () => 0);
+      expect(restarted.ledger({ repo: "o/r", pr: 7 })).toMatchObject({
+        reviewedSha: SHA1,
+        nextId: 2,
+        items: [{ id: "R1", severity: "medium", status: "open" }],
+      });
+      expect(restarted.ledger({ repo: "o/r", pr: 8 })).toBeNull();
+    });
+
+    it("restores the ledger and fails the check when GitHub refuses the review", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      const before = t.store.ledger({ repo: "o/r", pr: 7 });
+      await pushAt(SHA2);
+      t.state.failReview = true;
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      expect(t.store.get(2)!.status).toBe("failed");
+      expect(t.checks[1]!.conclusion).toBe("failure");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })).toEqual(before);
+    });
+
+    it("restores nothing to a pull request that had no ledger when the first review is refused", async () => {
+      t.state.failReview = true;
+      await push();
+      await t.finish("thr_1", medium());
+      expect(t.checks[0]!.conclusion).toBe("failure");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })).toBeNull();
+    });
+
+    it("fails the check, leaving the ledger alone, when a verify round cannot diff the push", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      const before = t.store.ledger({ repo: "o/r", pr: 7 });
+      await pushAt(SHA2);
+      t.state.diffFails = true;
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      expect(t.checks[1]!.conclusion).toBe("failure");
+      expect(t.reviews).toHaveLength(1);
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })).toEqual(before);
+    });
+
+    it("keeps blocking items open across an empty push", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      await pushAt(SHA2);
+      t.state.pushDiff = "";
+      await t.finish("thr_2", verifyResult({ findings: medium({ title: "New", severity: "high" }).findings }));
+      expect(t.checks[1]!.conclusion).toBe("failure");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.id)).toEqual(["R1"]);
     });
   });
 });

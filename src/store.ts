@@ -1,5 +1,6 @@
 // Review records in the plugin's SQLite database.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { Ledger, ReviewMode } from "./ledger.js";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -11,8 +12,12 @@ export type ReviewStatus =
   | "superseded" // a newer commit replaced it
   | "dropped"; // result arrived after the head moved
 
-/** `approval` records a human approval the bot mirrored; no reviewer thread ran. */
-export type ReviewTrigger = "push" | "command" | "manual" | "approval";
+/**
+ * `push` is new commits (`synchronize`), `open` is `opened`, `reopened` or
+ * `ready_for_review`, `command` is `/review`, `manual` is the CLI, and
+ * `approval` records a human approval the bot mirrored (no reviewer thread ran).
+ */
+export type ReviewTrigger = "push" | "open" | "command" | "manual" | "approval";
 
 export interface ReviewRecord {
   id: number;
@@ -33,6 +38,14 @@ export interface ReviewRecord {
   cleaned: boolean;
   /** Human reviewers were requested when this review was posted. */
   escalated: boolean;
+  /** Full review or verify-only round; null until the review is launched. */
+  mode: ReviewMode | null;
+  /** Verify mode: the ledger's reviewed commit the push is compared with. */
+  sinceSha: string | null;
+  /** Ledger items that had a dispute to rule on when the review started. */
+  disputed: string[];
+  /** A full review's draft submission, waiting for the skeptic pass. */
+  draft: string | null;
   detail: string | null;
   createdAt: number;
   updatedAt: number;
@@ -68,6 +81,17 @@ export const MIGRATIONS = [
     received_at INTEGER NOT NULL
   )`,
   `ALTER TABLE reviews ADD COLUMN escalated INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE reviews ADD COLUMN mode TEXT`,
+  `ALTER TABLE reviews ADD COLUMN since_sha TEXT`,
+  `ALTER TABLE reviews ADD COLUMN disputed TEXT`,
+  `ALTER TABLE reviews ADD COLUMN draft TEXT`,
+  `CREATE TABLE ledgers (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    ledger TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (repo, pr)
+  )`,
 ];
 
 interface Row {
@@ -88,6 +112,10 @@ interface Row {
   nudged: number;
   cleaned: number;
   escalated: number;
+  mode: ReviewMode | null;
+  since_sha: string | null;
+  disputed: string | null;
+  draft: string | null;
   detail: string | null;
   created_at: number;
   updated_at: number;
@@ -105,6 +133,10 @@ const COLUMNS: Record<string, string> = {
   nudged: "nudged",
   cleaned: "cleaned",
   escalated: "escalated",
+  mode: "mode",
+  sinceSha: "since_sha",
+  disputed: "disputed",
+  draft: "draft",
   detail: "detail",
   result: "result",
 };
@@ -123,9 +155,12 @@ export type ReviewPatch = Partial<
     | "nudged"
     | "cleaned"
     | "escalated"
+    | "mode"
+    | "sinceSha"
+    | "draft"
     | "detail"
   >
-> & { result?: string };
+> & { result?: string; disputed?: string[] };
 
 function toRecord(row: Row): ReviewRecord {
   return {
@@ -146,6 +181,10 @@ function toRecord(row: Row): ReviewRecord {
     nudged: row.nudged === 1,
     cleaned: row.cleaned === 1,
     escalated: row.escalated === 1,
+    mode: row.mode,
+    sinceSha: row.since_sha,
+    disputed: row.disputed === null ? [] : (JSON.parse(row.disputed) as string[]),
+    draft: row.draft,
     detail: row.detail,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -225,17 +264,46 @@ export class ReviewStore {
   }
 
   /**
-   * How many posted reviews in a row, newest first, requested changes on a
-   * pull request. An approval resets the count.
+   * The round count: how many posted reviews in a row, newest first,
+   * requested changes on a pull request. Any approval (the bot's or a mirrored
+   * human one) resets it, and so does an accepted `/review`: the count stops
+   * at the newest `command` review, which itself counts once posted.
    */
   consecutiveChangeRequests(filter: { repo: string; pr: number }): number {
     const rows = this.db
+      .prepare(`SELECT status, trigger, detail FROM reviews WHERE repo = ? AND pr = ? ORDER BY id DESC`)
+      .all(filter.repo, filter.pr) as Array<{ status: ReviewStatus; trigger: ReviewTrigger; detail: string | null }>;
+    let count = 0;
+    for (const row of rows) {
+      if (row.status === "posted") {
+        if (row.detail !== "request_changes") break;
+        count += 1;
+      }
+      if (row.trigger === "command") break;
+    }
+    return count;
+  }
+
+  /** A pull request's findings ledger, or null before its first full review. */
+  ledger(filter: { repo: string; pr: number }): Ledger | null {
+    const row = this.db
+      .prepare(`SELECT ledger FROM ledgers WHERE repo = ? AND pr = ?`)
+      .get(filter.repo, filter.pr) as { ledger: string } | undefined;
+    return row === undefined ? null : (JSON.parse(row.ledger) as Ledger);
+  }
+
+  /** Write a pull request's ledger; null deletes it. */
+  saveLedger(filter: { repo: string; pr: number }, ledger: Ledger | null): void {
+    if (ledger === null) {
+      this.db.prepare(`DELETE FROM ledgers WHERE repo = ? AND pr = ?`).run(filter.repo, filter.pr);
+      return;
+    }
+    this.db
       .prepare(
-        `SELECT detail FROM reviews WHERE status = 'posted' AND repo = ? AND pr = ? ORDER BY id DESC`,
+        `INSERT INTO ledgers (repo, pr, ledger, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (repo, pr) DO UPDATE SET ledger = excluded.ledger, updated_at = excluded.updated_at`,
       )
-      .all(filter.repo, filter.pr) as Array<{ detail: string | null }>;
-    const firstOther = rows.findIndex((row) => row.detail !== "request_changes");
-    return firstOther === -1 ? rows.length : firstOther;
+      .run(filter.repo, filter.pr, JSON.stringify(ledger), this.now());
   }
 
   /** Whether the bot already posted an approval of this commit. */
@@ -265,7 +333,7 @@ export class ReviewStore {
       const column = COLUMNS[key];
       if (column === undefined || value === undefined) continue;
       sets.push(`${column} = ?`);
-      values.push(typeof value === "boolean" ? (value ? 1 : 0) : value);
+      values.push(typeof value === "boolean" ? (value ? 1 : 0) : Array.isArray(value) ? JSON.stringify(value) : value);
     }
     sets.push(`updated_at = ?`);
     values.push(this.now(), id);

@@ -1,7 +1,8 @@
 // The structured result a reviewer thread submits, and the verdict the plugin
-// computes from it. The model supplies findings and scores; the pass/fail
-// decision is made here so it cannot be talked out of the rule.
+// computes from it. The model supplies findings; the pass/fail decision is made
+// here, from the ledger, so it cannot be talked out of the rule.
 import { z } from "zod";
+import { isBlocking, isOpen, type LedgerItem, type ReviewMode } from "./ledger.js";
 
 export const CRITERIA = [
   { key: "correctness", label: "Correctness + multiplayer" },
@@ -11,7 +12,6 @@ export const CRITERIA = [
 
 export type CriterionKey = (typeof CRITERIA)[number]["key"];
 
-export const MIN_PASSING_SCORE = 2;
 export const MAX_FINDINGS = 40;
 
 const scoreSchema = z.object({
@@ -24,8 +24,13 @@ const scoreSchema = z.object({
     .describe("One or two sentences justifying the score"),
 });
 
+const ITEM_ID = z.string().regex(/^R\d+$/);
+
+export const severitySchema = z.enum(["high", "medium", "low"]);
+export type Severity = z.infer<typeof severitySchema>;
+
 export const findingSchema = z.object({
-  severity: z.enum(["high", "medium", "low"]),
+  severity: severitySchema,
   rule: z
     .string()
     .trim()
@@ -59,6 +64,9 @@ export const findingSchema = z.object({
     .positive()
     .optional()
     .describe("First line of a multi-line range in the new version of the file"),
+  sameAs: ITEM_ID.optional().describe(
+    "The ledger item id (`R3`) this finding repeats, if any. A repeat of an open item adds nothing; a repeat of a fixed item reopens it; a dropped item stays dropped.",
+  ),
 });
 
 export const submissionSchema = z.object({
@@ -68,16 +76,75 @@ export const submissionSchema = z.object({
     .min(1)
     .max(4000)
     .describe("Short overall assessment of the pull request"),
-  scores: z.object({
-    correctness: scoreSchema,
-    tests: scoreSchema,
-    quality: scoreSchema,
-  }),
+  scores: z
+    .object({
+      correctness: scoreSchema,
+      tests: scoreSchema,
+      quality: scoreSchema,
+    })
+    .optional()
+    .describe("Informational; required in a full review. They do not decide the verdict."),
   findings: z.array(findingSchema).max(MAX_FINDINGS),
+  items: z
+    .array(
+      z.object({
+        id: ITEM_ID,
+        status: z.enum(["fixed", "open"]),
+        note: z.string().trim().max(1000).default(""),
+      }),
+    )
+    .max(200)
+    .optional()
+    .describe("For each open ledger item you were given: whether the current head fixes it"),
+  disputes: z
+    .array(
+      z.object({
+        id: ITEM_ID,
+        ruling: z.enum(["upheld", "dropped", "tie"]),
+        reason: z.string().trim().min(1).max(1000),
+      }),
+    )
+    .max(200)
+    .optional()
+    .describe("A ruling on each dispute you were given"),
 });
 
 export type Finding = z.infer<typeof findingSchema>;
 export type Submission = z.infer<typeof submissionSchema>;
+
+/** The only reasons the skeptic pass may drop a finding for. "Not worth it" is not one. */
+export const DISMISSAL_REASONS = ["do-not-flag", "unchanged-code", "misread", "duplicate"] as const;
+
+export const skepticSchema = z.object({
+  dismissals: z
+    .array(
+      z.object({
+        finding: z.number().int().positive().describe("The draft finding's number: 1 for F1"),
+        reason: z.enum(DISMISSAL_REASONS),
+        explanation: z.string().trim().min(1).max(1000),
+      }),
+    )
+    .max(MAX_FINDINGS)
+    .describe("Only the findings you can dismiss for one of the four reasons; an empty list keeps them all"),
+});
+
+export type SkepticPass = z.infer<typeof skepticSchema>;
+
+/** Drop the draft findings the skeptic dismissed; the rest go on. */
+export function applySkeptic(
+  findings: readonly Finding[],
+  pass: SkepticPass,
+): { kept: Finding[]; dismissed: Array<{ finding: Finding; reason: string; explanation: string }> } {
+  const byNumber = new Map(pass.dismissals.map((dismissal) => [dismissal.finding, dismissal]));
+  const kept: Finding[] = [];
+  const dismissed: Array<{ finding: Finding; reason: string; explanation: string }> = [];
+  findings.forEach((finding, index) => {
+    const dismissal = byNumber.get(index + 1);
+    if (dismissal === undefined) kept.push(finding);
+    else dismissed.push({ finding, reason: dismissal.reason, explanation: dismissal.explanation });
+  });
+  return { kept, dismissed };
+}
 
 export type Verdict = "approve" | "request_changes";
 
@@ -87,35 +154,19 @@ export interface VerdictResult {
   reasons: string[];
 }
 
-export function computeVerdict(submission: Submission): VerdictResult {
-  const reasons: string[] = [];
-  const high = submission.findings.filter(
-    (finding) => finding.severity === "high",
-  ).length;
-  if (high > 0) {
-    reasons.push(`${high} high-severity finding${high === 1 ? "" : "s"}`);
-  }
-  for (const criterion of CRITERIA) {
-    const { score } = submission.scores[criterion.key];
-    if (score < MIN_PASSING_SCORE) {
-      reasons.push(
-        `${criterion.label} scored ${score}, below the minimum of ${MIN_PASSING_SCORE}`,
-      );
-    }
-  }
+/** Request changes only while the ledger has an open high or medium item. Scores never decide. */
+export function computeVerdict(items: readonly LedgerItem[]): VerdictResult {
+  const blocking = items.filter(isBlocking);
+  if (blocking.length === 0) return { verdict: "approve", reasons: [] };
   return {
-    verdict: reasons.length === 0 ? "approve" : "request_changes",
-    reasons,
+    verdict: "request_changes",
+    reasons: [
+      `${blocking.length} open high or medium finding${blocking.length === 1 ? "" : "s"} (${blocking.map((item) => item.id).join(", ")})`,
+    ],
   };
 }
 
-const SEVERITY_ORDER = { high: 0, medium: 1, low: 2 } as const;
-
-export function sortFindings(findings: readonly Finding[]): Finding[] {
-  return [...findings].sort(
-    (a, b) => SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity],
-  );
-}
+export const SEVERITY_ORDER = { high: 0, medium: 1, low: 2 } as const;
 
 /** Keep model-written text from mentioning users or breaking out of a table cell. */
 export function sanitizeInline(text: string): string {
@@ -129,48 +180,68 @@ export function sanitizeBlock(text: string): string {
   return text.replace(/@(?=[A-Za-z0-9])/g, "@​");
 }
 
-export function renderFinding(finding: Finding): string {
+/** Starts with the item id in bold, which `parseItemId` reads back from the thread. */
+export function renderFinding(id: string, finding: Finding): string {
   const rule = finding.rule === "" ? "" : ` \`${sanitizeInline(finding.rule).replace(/`/g, "'")}\``;
-  return `**[${finding.severity}]**${rule} **${sanitizeInline(finding.title)}**\n\n${sanitizeBlock(finding.body)}`;
+  return `**${id}** **[${finding.severity}]**${rule} **${sanitizeInline(finding.title)}**\n\n${sanitizeBlock(finding.body)}`;
 }
 
-export interface Escalation {
+export const DISPUTE_HINT =
+  "To dispute a finding, reply on its thread with a line starting `dispute:` and the reason " +
+  "(a \"Do not flag\" clause, code the pull request does not change, a misread, or a duplicate). " +
+  "The next review rules on it once.";
+
+export interface RoundLimit {
   /** Reviews in a row that requested changes, this one included. */
   rounds: number;
-  /** Logins GitHub accepted as requested reviewers. */
+  /** Pushes are no longer reviewed until a `/review` or a human approval. */
+  stopped: boolean;
+  /** The label added to the pull request, or null when adding it failed. */
+  label: string | null;
+  /** Logins GitHub accepted as requested reviewers (only the first time per pull request). */
   requested: readonly string[];
   /** Logins GitHub refused (not a collaborator, for example). */
   failed: readonly string[];
 }
 
 /** Plugin-written, so it may name users; backticks keep it from pinging them twice. */
-export function renderEscalation(escalation: Escalation): string {
+export function renderRoundLimit(limit: RoundLimit): string {
   const names = (logins: readonly string[]) => logins.map((login) => `\`${login}\``).join(", ");
   const parts = [
-    `**Human review needed.** ${escalation.rounds} reviews in a row requested changes, which is the round limit.`,
+    `**Human review needed.** ${limit.rounds} reviews in a row requested changes, which is the round limit.`,
   ];
-  if (escalation.requested.length > 0) {
-    parts.push(`Requested a review from ${names(escalation.requested)}.`);
+  if (limit.stopped) {
+    parts.push("**Automatic reviews stopped:** new pushes are not reviewed until someone comments `/review` or a person approves.");
   }
-  if (escalation.failed.length > 0) {
-    parts.push(`Could not request a review from ${names(escalation.failed)}.`);
-  }
+  parts.push(limit.label === null ? "Could not add the needs-human label." : `Labelled \`${limit.label}\`.`);
+  if (limit.requested.length > 0) parts.push(`Requested a review from ${names(limit.requested)}.`);
+  if (limit.failed.length > 0) parts.push(`Could not request a review from ${names(limit.failed)}.`);
   return parts.join(" ");
 }
 
 export interface ReviewBodyInput {
-  submission: Submission;
+  mode: ReviewMode;
+  /** Verify mode: the commit the push is compared with. */
+  sinceSha?: string;
+  summary: string;
+  scores?: Submission["scores"];
   verdict: VerdictResult;
   reviewer: { providerId: string; model: string };
   authorship: string;
   headSha: string;
-  /** Findings that could not be anchored to a diff line. */
-  generalFindings: readonly Finding[];
+  /** Every ledger item after this review. */
+  items: readonly LedgerItem[];
+  /** New findings that could not be anchored to a diff line, with their item id. */
+  generalFindings: ReadonlyArray<{ id: string; finding: Finding }>;
   inlineCount: number;
-  /** Set when the round limit was reached and human reviewers were asked. */
-  escalation?: Escalation;
-  /** Set when pushes are no longer reviewed because this many reviews in a row requested changes. */
-  stoppedAfter?: number;
+  /** Findings the skeptic pass dismissed before posting. */
+  dismissed?: ReadonlyArray<{ finding: Finding; reason: string }>;
+  /** Verify-mode findings refused because they were low or outside the push's changes. */
+  rejectedCount?: number;
+  /** Findings not posted because they repeat an item dropped on a dispute. */
+  suppressedCount?: number;
+  /** Set when this review reached the round limit. */
+  roundLimit?: RoundLimit;
 }
 
 export function verdictHeadline(verdict: VerdictResult): string {
@@ -179,49 +250,87 @@ export function verdictHeadline(verdict: VerdictResult): string {
     : `Changes requested: ${verdict.reasons.join("; ")}`;
 }
 
+const STATUS_LABEL: Record<LedgerItem["status"], string> = {
+  open: "open",
+  fixed: "fixed",
+  "disputed-upheld": "open (dispute upheld)",
+  "disputed-dropped": "dropped (dispute)",
+};
+
 export function renderReviewBody(input: ReviewBodyInput): string {
-  const { submission, verdict } = input;
+  const { verdict } = input;
   const lines: string[] = [];
   lines.push(`## bb review: ${verdictHeadline(verdict)}`, "");
-  lines.push(sanitizeBlock(submission.summary), "");
-  if (input.escalation !== undefined) lines.push(`> ${renderEscalation(input.escalation)}`, "");
-  if (input.stoppedAfter !== undefined) {
+  lines.push(
+    input.mode === "full"
+      ? "_Full review._"
+      : `_Verify-only review of the changes since \`${(input.sinceSha ?? "").slice(0, 12)}\`: the findings were frozen at the full review; this round checks them and adds only high or medium problems the push itself introduced._`,
+    "",
+  );
+  lines.push(sanitizeBlock(input.summary), "");
+  if (input.roundLimit !== undefined) lines.push(`> ${renderRoundLimit(input.roundLimit)}`, "");
+  if (input.scores !== undefined) {
+    lines.push("| Criterion (informational) | Score | Rationale |", "| --- | --- | --- |");
+    for (const criterion of CRITERIA) {
+      const { score, rationale } = input.scores[criterion.key];
+      lines.push(`| ${criterion.label} | ${score}/3 | ${sanitizeInline(rationale)} |`);
+    }
+    lines.push("");
+  }
+  if (input.items.length > 0) {
     lines.push(
-      `> **Automatic reviews stopped.** ${input.stoppedAfter} reviews in a row requested changes, ` +
-        "so new pushes are not reviewed. Comment `/review` to run another review.",
+      "### Findings ledger",
       "",
+      "Only open high and medium items block. Lows stay as comments and never block.",
+      "",
+      "| Item | Severity | Status | Finding |",
+      "| --- | --- | --- | --- |",
     );
+    for (const item of input.items) {
+      const where = item.path === undefined ? "" : ` (${sanitizeInline(item.path)}${item.line === undefined ? "" : `:${item.line}`})`;
+      const status = isOpen(item) && item.severity !== "low" ? `**${STATUS_LABEL[item.status]}**` : STATUS_LABEL[item.status];
+      lines.push(`| ${item.id} | ${item.severity} | ${status} | ${sanitizeInline(item.title)}${where} |`);
+    }
+    lines.push("");
+  } else {
+    lines.push("No findings.", "");
   }
-  lines.push("| Criterion | Score | Rationale |", "| --- | --- | --- |");
-  for (const criterion of CRITERIA) {
-    const { score, rationale } = submission.scores[criterion.key];
-    lines.push(
-      `| ${criterion.label} | ${score}/3 | ${sanitizeInline(rationale)} |`,
-    );
-  }
-  lines.push("");
   if (input.generalFindings.length > 0) {
-    lines.push(
-      input.inlineCount > 0
-        ? "### Findings not attached to a diff line"
-        : "### Findings",
-      "",
-    );
-    for (const finding of sortFindings(input.generalFindings)) {
+    lines.push(input.inlineCount > 0 ? "### New findings not attached to a diff line" : "### New findings", "");
+    for (const { id, finding } of input.generalFindings) {
       const location =
         finding.path === undefined
           ? ""
           : `\n\n_${sanitizeInline(finding.path)}${finding.line === undefined ? "" : `:${finding.line}`}_`;
-      lines.push(`- ${renderFinding(finding)}${location}`, "");
+      lines.push(`- ${renderFinding(id, finding)}${location}`, "");
     }
-  } else if (input.inlineCount === 0) {
-    lines.push("No findings.", "");
+  }
+  const notes: string[] = [];
+  if ((input.rejectedCount ?? 0) > 0) {
+    notes.push(
+      `${input.rejectedCount} new finding(s) were not added: a verify-only round accepts only high or medium problems in lines this push changed.`,
+    );
+  }
+  if ((input.suppressedCount ?? 0) > 0) {
+    notes.push(`${input.suppressedCount} finding(s) repeated an item already dropped on a dispute and were not raised again.`);
+  }
+  if (notes.length > 0) lines.push(...notes.map((note) => `_${note}_`), "");
+  if (input.dismissed !== undefined && input.dismissed.length > 0) {
+    lines.push(
+      `<details><summary>${input.dismissed.length} draft finding(s) dismissed by the skeptic pass</summary>`,
+      "",
+      ...input.dismissed.map(({ finding, reason }) => `- [${finding.severity}] ${sanitizeInline(finding.title)}: ${reason}`),
+      "",
+      "</details>",
+      "",
+    );
   }
   lines.push(
     "---",
     `Reviewer: \`${input.reviewer.providerId}\` / \`${input.reviewer.model}\`. ` +
       `Authorship: ${input.authorship}. Reviewed at \`${input.headSha.slice(0, 12)}\`. ` +
-      "Comment `/review` to run the review again.",
+      "Comment `/review` for a full review. " +
+      DISPUTE_HINT,
   );
   return lines.join("\n");
 }

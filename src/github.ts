@@ -526,6 +526,28 @@ export class GitHubApp {
     await this.request(fullName, "POST", `${this.repoPath(fullName)}/issues/${number}/comments`, { body });
   }
 
+  /**
+   * Add a label to a pull request; GitHub creates the label if the repository
+   * lacks it. Needs Pull requests (write) or Issues (write).
+   */
+  async addLabel(fullName: string, number: number, label: string): Promise<void> {
+    await this.request(fullName, "POST", `${this.repoPath(fullName)}/issues/${number}/labels`, { labels: [label] });
+  }
+
+  /** Remove a label from a pull request; a label it does not have is not an error. */
+  async removeLabel(fullName: string, number: number, label: string): Promise<void> {
+    try {
+      await this.request(
+        fullName,
+        "DELETE",
+        `${this.repoPath(fullName)}/issues/${number}/labels/${encodeURIComponent(label)}`,
+      );
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 404) return;
+      throw error;
+    }
+  }
+
   /** Ask a user to review a pull request. Fails for the author and for non-collaborators. */
   async requestReviewer(fullName: string, number: number, login: string): Promise<void> {
     await this.request(

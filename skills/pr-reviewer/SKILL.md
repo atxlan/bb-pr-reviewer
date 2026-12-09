@@ -14,7 +14,7 @@ https://github.com/atxlan/bb-pr-reviewer.
 
 | Command | Effect |
 | --- | --- |
-| `bb pr-reviewer status [--limit N] [--json]` | Recent reviews, newest first: id, time, `repo#pr@sha`, status, trigger, model, thread id, and a detail line. |
+| `bb pr-reviewer status [--limit N] [--json]` | Recent reviews, newest first: id, time, `repo#pr@sha`, status, trigger, mode (`full` or `verify`), model, thread id, and a detail line. |
 | `bb pr-reviewer review <owner/repo> <number>` | Review the pull request's current head now. Works on drafts. Exits 1 when the review is skipped or cannot start, with the reason. |
 | `bb pr-reviewer doctor` | Check the App credentials, permissions and events, and each configured repository. Exits 1 on any failure. |
 | `bb plugin logs pr-reviewer -n 50` | Why a webhook was ignored or a review failed. |
@@ -26,6 +26,10 @@ https://github.com/atxlan/bb-pr-reviewer.
 | `running` | Check posted; the reviewer thread is starting or working. |
 | `submitted` | Result received; posting to GitHub. |
 | `posted` | Review and check run posted. The detail is `approve` or `request_changes`. |
+
+A `running` review whose thread has sent its draft is waiting for the skeptic
+pass; `bb pr-reviewer status --json` shows its `mode` (`full` or `verify`) and
+`draft`.
 | `failed` | No result. The check failed; the detail says why. |
 | `superseded` | A newer commit was pushed; the thread was stopped. |
 | `dropped` | The result arrived after the head moved or the pull request closed. |
@@ -35,10 +39,28 @@ Finished reviewer threads are archived, not deleted.
 
 ## How a review is decided
 
-- The reviewer thread submits scores and findings through the
-  `submit_pr_review` tool. The plugin computes the verdict: any high-severity
-  finding requests changes; otherwise it approves only if all three criteria
-  score at least 2.
+- A pull request gets one **full review** (on open, reopen, ready for review,
+  `/review`, or `bb pr-reviewer review`). Its findings pass a skeptic step in
+  the same thread (`submit_skeptic_pass`), which may drop a finding only as
+  "Do not flag", unchanged code, misread, or duplicate. The survivors get ids
+  `R1`, `R2`, … and are saved in the pull request's **ledger** with the
+  reviewed commit.
+- Each later push gets a **verify-only round**: the ledger plus
+  `git diff <reviewed-sha>..HEAD`. The reviewer marks open items fixed or still
+  open and rules on disputes. A new finding survives only if it is high or
+  medium and on a line the push changed. If the reviewed commit is no longer in
+  the head's history (force-push, rebase), the push gets a full review.
+- The plugin computes the verdict from the ledger: changes are requested only
+  while a high or medium item is open. Lows never block; the three rubric
+  scores are informational.
+- A dispute is a reply on a finding's thread with a line starting `dispute:`,
+  from the author, a CODEOWNERS user, or a `reviewCommandUsers` user. The next
+  review rules on it once: upheld, dropped (never raised again), or tie (high
+  and medium stay, low goes).
+- After `maxReviewRounds` change requests in a row (the full review plus the
+  verify rounds), the pull request is labelled `needs-human`,
+  `humanReviewers` are requested, and pushes are no longer reviewed. A `/review`
+  or a human approval resets this and removes the label.
 - The reviewer model depends on who wrote the commits, counted by
   `Co-Authored-By` trailers over non-merge commits: a strict Claude majority
   is reviewed by the Codex setting, a strict Codex majority by the Claude
@@ -70,8 +92,8 @@ Read them with `bb plugin config pr-reviewer`; change one with
 | `timeoutMinutes` | Minutes before an unfinished review fails (5-240). |
 | `reviewCommandUsers` | Comma-separated GitHub usernames who may comment `/review`, in addition to the pull request's author and individual CODEOWNERS users. A refused `/review` gets a reply on the pull request with the reason. |
 | `humanReviewers` | Comma-separated GitHub usernames requested as reviewers when a pull request reaches the round limit. Empty turns it off. They must be collaborators; the pull request's author is skipped. |
-| `maxReviewRounds` | Reviews in a row that must request changes before `humanReviewers` are asked (1-20, default 3). An approval resets the count; humans are asked once per pull request. |
-| `stopAtRoundLimit` | Stop reviewing pushes once `maxReviewRounds` reviews in a row requested changes, so agents answering each review with another push do not loop. The last review says so. `/review` still runs; an approval resumes push reviews. Default off. |
+| `maxReviewRounds` | The round limit: reviews in a row that request changes (default 3: the full review plus two verify-only rounds) before the pull request is labelled `needs-human` and `humanReviewers` are asked (1-20). An approval or an accepted `/review` resets the count; humans are asked once per pull request. |
+| `stopAtRoundLimit` | Stop reviewing pushes at the round limit, so agents answering each review with another push do not loop. The last review says so. A `/review` or a human approval resumes push reviews and removes the label. Default on. |
 | `mirrorHumanApproval` | When a person with write access (not the author) approves the current head, stop any running review, approve too and pass the check. Its status row has trigger `approval` and no thread. Needs the App subscribed to the Pull request review event. Default on. |
 | `permissionMode` | Permission mode of reviewer threads. |
 | `archiveThreads` | Archive reviewer threads when they finish. |
@@ -83,6 +105,8 @@ reviewer setting.
 
 - Do not post reviews, checks or comments to GitHub yourself. Only the plugin
   talks to GitHub, as the App.
+- Do not edit the ledger or a finding's id by hand; the plugin's database is
+  the source of truth and the review body only shows it.
 - Do not override a verdict. Repository admins bypass through GitHub's branch
   protection; the plugin has no override.
 - The webhook is `POST /api/v1/plugins/pr-reviewer/http/webhook`. It rejects
