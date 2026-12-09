@@ -266,14 +266,17 @@ export function applyReview(input: ApplyInput): ApplyResult {
   const rejected: Finding[] = [];
   const suppressed: Finding[] = [];
   for (const finding of input.submission.findings) {
-    if (input.mode === "verify") {
+    const same = matchFor(finding);
+    // A regression of a fixed item only reopens it, so it cannot widen the review: it skips the
+    // line filter (a regression is often a deleted guard, which adds no line).
+    const reopens = same?.status === "fixed";
+    if (input.mode === "verify" && !reopens) {
       // Only the fix itself breaking something may add to a frozen list.
       if (finding.severity === "low" || input.pushLines === null || !inLines(finding, input.pushLines)) {
         rejected.push(finding);
         continue;
       }
     }
-    const same = matchFor(finding);
     if (same !== undefined) {
       if (same.status === "disputed-dropped") {
         suppressed.push(finding);

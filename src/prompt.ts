@@ -415,7 +415,7 @@ export function buildPrompt(input: PromptInput): string {
         "- `summary`: one or two sentences on what the push changed about the open items.",
         ...(itemsLine === null ? [] : [itemsLine]),
         ...(disputesLine === null ? [] : [disputesLine]),
-        `- \`findings\`: usually empty. Add one only when the push itself broke something, including reintroducing a \`fixed\` item (then set \`sameAs\` to its id): it must be \`high\` or \`medium\` and point at a line this push added. Anything else is discarded, so do not go looking for new problems in code the full review already saw. ${findingFields}`,
+        `- \`findings\`: usually empty. If the push reintroduces a \`fixed\` item (for example by deleting its fix), submit it with \`sameAs\` set to its id; that reopens it wherever it is. Otherwise add a finding only when the push itself broke something: it must be \`high\` or \`medium\` and point at a line this push added. Anything else is discarded, so do not go looking for new problems in code the full review already saw. ${findingFields}`,
         "- `scores`: leave out.",
         "",
         "The plugin computes the verdict from the ledger: it requests changes only while a high or medium item is open. Low items never block.",

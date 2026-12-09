@@ -316,6 +316,21 @@ describe("ledger", () => {
     });
     expect(result.raised.map(({ item }) => item.title)).toEqual(["in push"]);
     expect(result.rejected.map((rejected) => rejected.title)).toEqual(["low", "other line", "other file", "nowhere"]);
+    // A regression of a fixed item reopens it even with no added line (a deleted guard), but adds nothing new.
+    const regression = applyReview({
+      ledger: ledger([{ id: "R1", status: "fixed" }, { id: "R2", status: "disputed-dropped" }]),
+      mode: "verify",
+      headSha: "h".repeat(40),
+      submission: {
+        summary: "x",
+        findings: [finding({ sameAs: "R1", line: 99 }), finding({ sameAs: "R2", line: 99 }), finding({ title: "new", line: 99 })],
+      },
+      disputed: [],
+      pushLines,
+    });
+    expect(regression.ledger.items.map((item) => item.status)).toEqual(["open", "disputed-dropped"]);
+    expect(regression.raised).toEqual([]);
+    expect(regression.rejected.map((rejected) => rejected.title)).toEqual(["New", "new"]);
     // Without the push's lines, nothing new is accepted.
     expect(
       applyReview({ ledger: null, mode: "verify", headSha: "h", submission: { summary: "x", findings: [finding()] }, disputed: [], pushLines: null }).raised,

@@ -989,6 +989,20 @@ describe("ReviewService", () => {
         expect(t.checks[2]!.conclusion).toBe("failure");
       });
 
+      it("reopens a fixed item when a push deletes its fix, though the push adds no line", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        expect(t.checks[1]!.conclusion).toBe("success");
+        t.state.pushDiff = "diff --git a/a.cs b/a.cs\n--- a/a.cs\n+++ b/a.cs\n@@ -2 +1,0 @@\n-guard\n";
+        await pushAt(SHA3);
+        expect(t.spawned[2]!.prompt).toContain("that reopens it wherever it is");
+        await t.finish("thr_3", verifyResult({ findings: medium({ title: "Guard deleted", sameAs: "R1", line: 1 }).findings }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([expect.objectContaining({ id: "R1", status: "open" })]);
+        expect(t.checks[2]!.conclusion).toBe("failure");
+      });
+
       it("ignores a verify finding on a line that is only context in the PR patch (merged-in base code)", async () => {
         await push();
         await t.finish("thr_1", approve);
