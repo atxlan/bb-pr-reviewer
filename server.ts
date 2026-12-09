@@ -14,15 +14,16 @@ import { z } from "zod";
 import { compileTrailerPattern } from "./src/authorship.js";
 import { realGit } from "./src/git.js";
 import { GitHubApp, parsePrivateKey, splitRepo } from "./src/github.js";
-import { DEFAULT_THREAD_BUDGETS, SUBMIT_TOOL } from "./src/prompt.js";
+import { DEFAULT_THREAD_BUDGETS, SKEPTIC_TOOL, SUBMIT_TOOL } from "./src/prompt.js";
 import {
+  parseBotLogins,
   parseLogins,
   ReviewService,
   type ResolvedSettings,
   type SettledOutcome,
 } from "./src/reviewer.js";
 import { MIGRATIONS, ReviewStore, type ReviewRecord } from "./src/store.js";
-import { submissionSchema } from "./src/verdict.js";
+import { skepticSchema, submissionSchema } from "./src/verdict.js";
 import { decideWebhook, verifySignature } from "./src/webhook.js";
 
 const MAX_WEBHOOK_BYTES = 25 * 1024 * 1024;
@@ -164,6 +165,14 @@ export default async function plugin(bb: BbPluginApi) {
         .refine((value) => isValid(() => parseLogins(value)), "Must be a comma-separated list of GitHub usernames"),
       default: "",
     },
+    disputeBots: {
+      type: "string",
+      label: "Bot accounts whose `dispute:` replies count, e.g. the agent that opens the pull requests (comma-separated, `[bot]` optional). They can't run /review.",
+      experimental_schema: z
+        .string()
+        .refine((value) => isValid(() => parseBotLogins(value)), "Must be a comma-separated list of GitHub bot usernames"),
+      default: "",
+    },
     humanReviewers: {
       type: "string",
       label: "GitHub usernames to request a review from at the round limit (comma-separated; empty for none)",
@@ -174,14 +183,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
     maxReviewRounds: {
       type: "number",
-      label: "Reviews in a row requesting changes before humans are asked (and reviews stop, if enabled)",
+      label: "Round limit: reviews in a row requesting changes (the full review plus verify-only rounds) before the pull request is labelled needs-human, humans are asked, and push reviews stop (if enabled)",
       experimental_schema: z.number().int().min(1).max(20),
       default: 3,
     },
     stopAtRoundLimit: {
       type: "boolean",
-      label: "Stop reviewing pushes once the round limit is reached (comment /review to run one)",
-      default: false,
+      label: "Stop reviewing pushes once the round limit is reached (a /review or a human approval resumes them)",
+      default: true,
     },
     mirrorHumanApproval: {
       type: "boolean",
@@ -226,6 +235,7 @@ export default async function plugin(bb: BbPluginApi) {
       permissionMode: s.permissionMode as ResolvedSettings["permissionMode"],
       archiveThreads: s.archiveThreads,
       reviewCommandUsers: parseLogins(s.reviewCommandUsers),
+      disputeBots: parseBotLogins(s.disputeBots),
       humanReviewers: parseLogins(s.humanReviewers),
       maxRounds: s.maxReviewRounds,
       stopAtRoundLimit: s.stopAtRoundLimit,
@@ -375,7 +385,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       const request =
         decision.kind === "review"
-          ? { repo: decision.repo, number: decision.number, trigger: "push" as const }
+          ? { repo: decision.repo, number: decision.number, trigger: decision.trigger }
           : {
               repo: decision.repo,
               number: decision.number,
@@ -403,7 +413,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: SUBMIT_TOOL,
     description:
-      "Submit the finished pull request review: a summary, a 0-3 score with rationale for each rubric criterion, and the findings. Call it exactly once, at the end of the review.",
+      "Submit the finished pull request review: a summary, the findings, and (as the prompt asks) scores, ledger item statuses and dispute rulings. Call it once, at the end of the review.",
     presentation: {
       label: { pending: "Submitting the review", completed: "Submitted the review" },
     },
@@ -418,10 +428,26 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: SKEPTIC_TOOL,
+    description:
+      "Submit the skeptic pass over your draft findings: the ones you dismiss, each for one of the four allowed reasons. An empty list keeps them all. Call it once, after submit_pr_review asks for it.",
+    presentation: {
+      label: { pending: "Submitting the skeptic pass", completed: "Submitted the skeptic pass" },
+    },
+    parameters: skepticSchema,
+    async execute(pass, { threadId }) {
+      const outcome = await service.submitSkeptic(threadId, pass);
+      return outcome.ok
+        ? outcome.message
+        : { content: [{ type: "text", text: outcome.message }], isError: true };
+    },
+  });
+
   bb.agents.configure((context) => {
     const isReview = context.pluginMetadata.prReview === true;
     return {
-      tools: isReview ? [SUBMIT_TOOL] : [],
+      tools: isReview ? [SUBMIT_TOOL, SKEPTIC_TOOL] : [],
       // Operator documentation is for ordinary threads, not for reviewers.
       skills: isReview ? [] : ["pr-reviewer"],
     };
@@ -465,6 +491,7 @@ export default async function plugin(bb: BbPluginApi) {
       `${review.repo}#${review.pr}@${review.sha.slice(0, 7)}`,
       review.status,
       review.trigger,
+      review.mode ?? "-",
       review.model ?? "-",
       review.threadId ?? "-",
     ].join("  ") + detail;
@@ -500,7 +527,7 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }),
         review: cliCommand({
-          summary: "Review a pull request's current head now, as a push would",
+          summary: "Run a full review of a pull request's current head now",
           positionals: [
             { name: "repo", description: "Repository as owner/repo", required: true },
             { name: "pr", description: "Pull request number", required: true },

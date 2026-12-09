@@ -71,7 +71,8 @@ const pullRequestReviewEventSchema = z.object({
 });
 
 export type WebhookDecision =
-  | { kind: "review"; repo: string; number: number; sha: string }
+  /** `push` (synchronize) may be a verify-only round; `open` is always a full review. */
+  | { kind: "review"; repo: string; number: number; sha: string; trigger: "push" | "open" }
   | { kind: "command"; repo: string; number: number; commenter: string }
   | { kind: "approval"; repo: string; number: number; sha: string; approver: string }
   | { kind: "ignore"; reason: string };
@@ -93,7 +94,13 @@ export function decideWebhook(event: string, payload: unknown): WebhookDecision 
     if (pr.head.repo === null || pr.head.repo.full_name !== pr.base.repo.full_name) {
       return { kind: "ignore", reason: "pull request comes from a fork" };
     }
-    return { kind: "review", repo: repository.full_name, number, sha: pr.head.sha };
+    return {
+      kind: "review",
+      repo: repository.full_name,
+      number,
+      sha: pr.head.sha,
+      trigger: action === "synchronize" ? "push" : "open",
+    };
   }
   if (event === "issue_comment") {
     const parsed = issueCommentEventSchema.safeParse(payload);

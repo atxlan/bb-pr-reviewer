@@ -91,6 +91,10 @@ describe("plugin", () => {
       findings: [],
     });
     expect(JSON.stringify(result)).toContain("not a pull request review");
+    expect(JSON.stringify(review)).toContain("submit_skeptic_pass");
+    expect(JSON.stringify(ordinary)).not.toContain("submit_skeptic_pass");
+    const skeptic = await host.harness.behavior.callAgentTool("submit_skeptic_pass", { dismissals: [] });
+    expect(JSON.stringify(skeptic)).toContain("not a pull request review");
     await host.harness.lifecycle.dispose();
   });
 

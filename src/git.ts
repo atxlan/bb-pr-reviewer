@@ -13,6 +13,10 @@ export interface GitRunner {
   addWorktree(repoPath: string, worktreePath: string, sha: string): Promise<void>;
   removeWorktree(repoPath: string, worktreePath: string): Promise<void>;
   mergeBase(repoPath: string, a: string, b: string): Promise<string | null>;
+  /** Whether `ancestor` is in `head`'s history. False when either commit is missing. */
+  isAncestor(repoPath: string, ancestor: string, head: string): Promise<boolean>;
+  /** `git diff -U0 from to`: the patch text, without context lines. */
+  diff(repoPath: string, from: string, to: string): Promise<string>;
 }
 
 const TOKEN_ENV = "BB_PR_REVIEWER_GIT_TOKEN";
@@ -103,5 +107,24 @@ export const realGit: GitRunner = {
     } catch {
       return null;
     }
+  },
+
+  async isAncestor(repoPath, ancestor, head) {
+    assertSha(ancestor);
+    assertSha(head);
+    try {
+      // Exit 0: ancestor. Exit 1: not. Anything else (a missing commit) throws too.
+      await run(repoPath, ["merge-base", "--is-ancestor", ancestor, head]);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  async diff(repoPath, from, to) {
+    assertSha(from);
+    assertSha(to);
+    // Unquoted names, so they match GitHub's file names.
+    return run(repoPath, ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", from, to]);
   },
 };

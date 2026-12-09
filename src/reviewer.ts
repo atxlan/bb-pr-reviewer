@@ -11,7 +11,7 @@ import {
   type TrailerPatterns,
 } from "./authorship.js";
 import { CODEOWNERS_PATHS, mayTriggerReview, parseCodeownersUsers } from "./codeowners.js";
-import { anchorFor, commentableLines } from "./diff.js";
+import { anchorFor, commentableLines, pullAddedLines, type CommentableLines } from "./diff.js";
 import type { GitRunner } from "./git.js";
 import {
   GitHubApiError,
@@ -20,18 +20,43 @@ import {
   type PullRequest,
   type ReviewCommentInput,
 } from "./github.js";
-import { buildPrompt, NUDGE_PROMPT, type PromptThread, type ThreadBudgets } from "./prompt.js";
+import {
+  addedLines,
+  applyReview,
+  chooseMode,
+  collectDiscussion,
+  collectDisputes,
+  earlierFindingThreads,
+  intersectLines,
+  parseDispute,
+  unaccountedThreads,
+  type Ledger,
+} from "./ledger.js";
+import {
+  buildPrompt,
+  buildSkepticPrompt,
+  NUDGE_PROMPT,
+  SKEPTIC_NUDGE_PROMPT,
+  type PromptThread,
+  type ThreadBudgets,
+} from "./prompt.js";
 import type { ReviewRecord, ReviewStore, ReviewTrigger } from "./store.js";
 import {
+  applySkeptic,
   computeVerdict,
   renderFinding,
   renderReviewBody,
-  sortFindings,
+  SEVERITY_ORDER,
+  submissionSchema,
   verdictHeadline,
-  type Escalation,
   type Finding,
+  type RoundLimit,
+  type SkepticPass,
   type Submission,
 } from "./verdict.js";
+
+/** Added when the round limit is reached; removed by `/review` or a human approval. */
+export const NEEDS_HUMAN_LABEL = "needs-human";
 
 export interface ResolvedSettings {
   /** Lowercased `owner/repo` to bb project id. */
@@ -47,14 +72,29 @@ export interface ResolvedSettings {
   archiveThreads: boolean;
   /** GitHub logins allowed to run `/review` besides the author and code owners. */
   reviewCommandUsers: string[];
+  /**
+   * Bot logins (without `[bot]`) whose `dispute:` replies count, e.g. the agent that authors the
+   * pull requests. They may dispute only: bots never run `/review`, so they can't reset the round
+   * limit, and this bot's own login never counts.
+   */
+  disputeBots: string[];
   /** GitHub logins asked to review once the round limit is reached. Empty turns it off. */
   humanReviewers: string[];
-  /** Reviews in a row that must request changes before humans are asked. */
+  /**
+   * The round limit: reviews in a row that requested changes (the full review
+   * plus the verify-only rounds after it) before the pull request is labelled
+   * `needs-human` and humans are asked.
+   */
   maxRounds: number;
-  /** Stop reviewing pushes once `maxRounds` reviews in a row requested changes. */
+  /** Stop reviewing pushes at the round limit until a `/review` or a human approval. */
   stopAtRoundLimit: boolean;
   /** Approve and pass the check when a person with write access approves the head commit. */
   mirrorHumanApproval: boolean;
+}
+
+/** Bot logins for `disputeBots`: GitHub usernames, with or without the `[bot]` suffix. */
+export function parseBotLogins(value: string): string[] {
+  return parseLogins(value.replace(/\[bot\]/gi, ""));
 }
 
 /** Parse a comma- or whitespace-separated list of GitHub logins; throws on an invalid one. */
@@ -85,7 +125,10 @@ export type GitHubClient = Pick<
   | "createCheckRun"
   | "completeCheckRun"
   | "createReview"
+  | "listReviews"
   | "requestReviewer"
+  | "addLabel"
+  | "removeLabel"
   | "createIssueComment"
   | "collaboratorPermission"
   | "installationToken"
@@ -156,6 +199,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Hidden in each posted review body, so a restart can tell whether a review reached GitHub. */
+function reviewMarker(reviewId: number): string {
+  return `<!-- bb-review:${reviewId} -->`;
+}
+
 function isFork(pr: PullRequest): boolean {
   return pr.head.repo === null || pr.head.repo.full_name !== pr.base.repo.full_name;
 }
@@ -182,8 +230,10 @@ export class ReviewService {
 
   /**
    * Start a review of a pull request's current head.
-   * `push` comes from a pull_request webhook, `command` from a `/review`
-   * comment (which carries the commenter), `manual` from the CLI.
+   * `push` (new commits) and `open` (opened, reopened, ready for review) come
+   * from a pull_request webhook, `command` from a `/review` comment (which
+   * carries the commenter), `manual` from the CLI. Only `push` can be a
+   * verify-only round; everything else is a full review.
    */
   requestReview(args: {
     repo: string;
@@ -218,7 +268,7 @@ export class ReviewService {
     };
     if (pr.state !== "open") return skip("pull request is not open");
     if (isFork(pr)) return skip("pull request comes from a fork");
-    if (pr.draft && args.trigger === "push") {
+    if (pr.draft && (args.trigger === "push" || args.trigger === "open")) {
       return { status: "skipped", reason: "pull request is a draft" };
     }
     const defaultBranch = pr.base.repo.default_branch;
@@ -250,6 +300,8 @@ export class ReviewService {
     const active = deps.store.active({ repo, pr: pr.number });
     if (active.some((review) => review.sha === sha)) return skip("this commit is already being reviewed");
     for (const stale of active) await this.supersede(stale);
+    // An accepted `/review` resets the round count (store.consecutiveChangeRequests), so the label goes too.
+    if (args.trigger === "command") await this.clearNeedsHuman(github, repo, pr.number);
 
     const checkRunId = await github.createCheckRun(repo, {
       name: settings.checkName,
@@ -378,12 +430,22 @@ export class ReviewService {
         true,
       );
       deps.store.transition(review.id, "running", "posted", { detail: "approve" });
+      // The approval resets the round count, so the pull request no longer needs a human.
+      await this.clearNeedsHuman(github, repo, pr.number);
       deps.log.info(`review ${review.id}: mirrored ${args.approver}'s approval of ${repo}#${pr.number}`);
       return { status: "approved", reviewId: review.id };
     } catch (error) {
       const reason = errorMessage(error);
       await this.fail(review.id, `Approving after ${args.approver}'s approval failed: ${reason}`);
       return { status: "failed", reviewId: review.id, reason };
+    }
+  }
+
+  private async clearNeedsHuman(github: GitHubClient, repo: string, number: number): Promise<void> {
+    try {
+      await github.removeLabel(repo, number, NEEDS_HUMAN_LABEL);
+    } catch (error) {
+      this.deps.log.warn(`${repo}#${number}: could not remove the ${NEEDS_HUMAN_LABEL} label: ${errorMessage(error)}`);
     }
   }
 
@@ -452,7 +514,9 @@ export class ReviewService {
         ? null
         : await github.getFileText(repo, settings.rulebookPath, defaultBranch);
     const botLogin = `${(await github.appSlug()).toLowerCase()}[bot]`;
-    const threads: PromptThread[] = (await github.listReviewThreads(repo, pr.number)).map(
+    const ledger = await this.settledLedger(github, { repo, pr: pr.number }, botLogin);
+    const rawThreads = await github.listReviewThreads(repo, pr.number);
+    const threads: PromptThread[] = rawThreads.map(
       (thread) => ({
         path: thread.path,
         line: thread.line,
@@ -478,6 +542,51 @@ export class ReviewService {
     const mergeBaseSha =
       (await deps.git.mergeBase(checkout.path, pr.base.sha, review.sha)) ?? pr.base.sha;
 
+    // A push is verify-only when the ledger's reviewed commit is still in the head's history.
+    let reviewedShaIsAncestor = false;
+    if (review.trigger === "push" && ledger !== null) {
+      // After a force-push GitHub may no longer serve it; a local copy still counts.
+      await deps.git.fetchCommits(checkout.path, token, [ledger.reviewedSha]).catch((error: unknown) => {
+        deps.log.warn(`review ${review.id}: the reviewed commit could not be fetched: ${errorMessage(error)}`);
+      });
+      reviewedShaIsAncestor = await deps.git.isAncestor(checkout.path, ledger.reviewedSha, review.sha);
+    }
+    const { mode, why } = chooseMode({ trigger: review.trigger, ledger, reviewedShaIsAncestor });
+    deps.log.info(`review ${review.id}: ${mode} review: ${why}`);
+
+    // Disputes come from people who may run `/review`, on this bot's own finding threads.
+    // Any other reply on an open item is discussion: context for the reviewer, never a ruling.
+    let disputes: ReturnType<typeof collectDisputes> = [];
+    let discussion: ReturnType<typeof collectDiscussion> = [];
+    if (ledger?.items.some((item) => item.status === "open" || item.status === "disputed-upheld") === true) {
+      const codeowners = await this.codeowners(github, repo, defaultBranch);
+      const allowed = new Set(settings.reviewCommandUsers.map((login) => login.toLowerCase()));
+      const ownBot = (await github.appSlug()).toLowerCase();
+      const disputeBots = new Set(settings.disputeBots.map((login) => login.toLowerCase()).filter((login) => login !== ownBot));
+      const botMayDispute = (login: string) => disputeBots.has(login.toLowerCase().replace(/\[bot\]$/, ""));
+      const mayDispute = (reply: { author: string; authorIsBot: boolean }) =>
+        reply.authorIsBot
+          ? botMayDispute(reply.author)
+          : mayTriggerReview({ commenter: reply.author, prAuthor: pr.user.login, codeowners, allowed });
+      const disputeThreads = rawThreads.map((thread, index) => ({ rootByBot: threads[index]!.rootByBot, comments: thread.comments }));
+      disputes = collectDisputes(disputeThreads, ledger, mayDispute);
+      discussion = collectDiscussion(
+        disputeThreads,
+        ledger,
+        (reply) => mayDispute(reply) && parseDispute(reply.body) !== null,
+        undefined,
+        botMayDispute,
+      );
+    }
+    // The first ledger-backed review must account for this bot's open findings from before the ledger.
+    const earlier = mode === "full" && ledger === null ? earlierFindingThreads(threads) : [];
+    deps.store.update(review.id, {
+      mode,
+      ...(mode === "verify" && ledger !== null ? { sinceSha: ledger.reviewedSha } : {}),
+      disputed: disputes.map((dispute) => dispute.itemId),
+      earlier,
+    });
+
     const prompt = buildPrompt({
       repo,
       number: pr.number,
@@ -495,6 +604,12 @@ export class ReviewService {
       rulebookPath: settings.rulebookPath,
       threads,
       budgets: settings.threadBudgets,
+      mode,
+      ...(mode === "verify" && ledger !== null ? { sinceSha: ledger.reviewedSha } : {}),
+      ledger: ledger?.items ?? [],
+      disputes,
+      discussion,
+      earlierThreads: earlier,
     });
     const thread = await deps.threads.spawn({
       projectId: review.projectId,
@@ -511,28 +626,79 @@ export class ReviewService {
     return thread.id;
   }
 
-  /** The reviewer thread's structured result, already schema-validated. */
+  /**
+   * The reviewer thread's structured result, already schema-validated. A full
+   * review with findings is held as a draft and answered with the skeptic
+   * pass; everything else is posted now.
+   */
   async submit(threadId: string, submission: Submission): Promise<SubmitOutcome> {
     const { deps } = this;
     const review = deps.store.byThread(threadId);
     if (review === null) {
       return { ok: false, message: "This thread is not a pull request review." };
     }
+    if (review.status !== "running") {
+      return { ok: false, message: `This review is already ${review.status}; nothing was recorded.` };
+    }
+    if (review.draft !== null) {
+      return { ok: false, message: "Your draft is already recorded. Run the skeptic pass and submit it with its own tool." };
+    }
+    if (review.mode === "full" && submission.scores === undefined) {
+      return { ok: false, message: "A full review needs `scores` for every criterion. Submit again with them." };
+    }
+    const missing = review.mode === "full" ? unaccountedThreads(review.earlier, submission) : [];
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        message:
+          `Account for every earlier finding thread you were asked about (${missing.join(", ")}): ` +
+          "carry each one that still applies into `findings` with `carriedFrom`, or list it in `earlierThreads` as `fixed` or `wrong` with a note. Submit again.",
+      };
+    }
+    if (review.mode === "full" && submission.findings.length > 0) {
+      // Conditional on still running, so a superseded review cannot take a draft.
+      const drafted = deps.store.transition(review.id, "running", "running", { draft: JSON.stringify(submission) });
+      if (!drafted) return { ok: false, message: "This review is no longer running; nothing was recorded." };
+      return { ok: true, message: buildSkepticPrompt(submission.findings) };
+    }
     const claimed = deps.store.transition(review.id, "running", "submitted", {
       result: JSON.stringify(submission),
     });
     if (!claimed) {
-      return {
-        ok: false,
-        message: `This review is already ${review.status}; nothing was recorded.`,
-      };
+      return { ok: false, message: `This review is no longer running; nothing was recorded.` };
     }
-    await this.finalize(review, submission);
+    await this.finalize(review, submission, []);
     return { ok: true, message: "Review recorded. Stop now; there is nothing else to do." };
   }
 
-  private async finalize(review: ReviewRecord, submission: Submission): Promise<void> {
+  /** The skeptic pass over a full review's draft: drop what it dismissed, post the rest. */
+  async submitSkeptic(threadId: string, pass: SkepticPass): Promise<SubmitOutcome> {
     const { deps } = this;
+    const review = deps.store.byThread(threadId);
+    if (review === null) {
+      return { ok: false, message: "This thread is not a pull request review." };
+    }
+    if (review.status !== "running" || review.draft === null) {
+      return { ok: false, message: "There is no draft review waiting for a skeptic pass." };
+    }
+    const draft = submissionSchema.parse(JSON.parse(review.draft));
+    const { kept, dismissed } = applySkeptic(draft.findings, pass);
+    const submission: Submission = { ...draft, findings: kept };
+    const claimed = deps.store.transition(review.id, "running", "submitted", {
+      result: JSON.stringify({ ...submission, dismissed }),
+    });
+    if (!claimed) return { ok: false, message: "This review is no longer running; nothing was recorded." };
+    await this.finalize(review, submission, dismissed);
+    return { ok: true, message: "Review recorded. Stop now; there is nothing else to do." };
+  }
+
+  private async finalize(
+    review: ReviewRecord,
+    submission: Submission,
+    dismissed: ReadonlyArray<{ finding: Finding; reason: string }>,
+  ): Promise<void> {
+    const { deps } = this;
+    const key = { repo: review.repo, pr: review.pr };
     try {
       const github = await deps.github();
       const pr = await github.getPull(review.repo, review.pr);
@@ -548,14 +714,45 @@ export class ReviewService {
         return;
       }
 
-      const verdict = computeVerdict(submission);
-      const lines = commentableLines(await github.listPullFiles(review.repo, review.pr));
+      const current = deps.store.get(review.id) ?? review;
+      const mode = current.mode ?? "full";
+      const files = await github.listPullFiles(review.repo, review.pr);
+      // Where inline comments may go (including context lines).
+      const lines = commentableLines(files);
+      let pushLines: CommentableLines | null = null;
+      if (mode === "verify") {
+        if (current.sinceSha === null || current.repoPath === null) {
+          throw new Error("a verify-only round lost the commit it compares with");
+        }
+        // Lines the push added that the pull request itself adds. Context lines in the PR patch
+        // are excluded: after a merge of the base branch they can be base-branch code.
+        pushLines = intersectLines(
+          addedLines(await deps.git.diff(current.repoPath, current.sinceSha, review.sha)),
+          pullAddedLines(files),
+        );
+      }
+      const botLogin = `${(await github.appSlug()).toLowerCase()}[bot]`;
+      const previous = await this.settledLedger(github, key, botLogin);
+      const applied = applyReview({
+        ledger: previous,
+        mode,
+        headSha: review.sha,
+        submission,
+        disputed: current.disputed,
+        pushLines,
+        duplicates: dismissed.flatMap(({ finding, reason }) => (reason === "duplicate" ? [finding] : [])),
+      });
+      const verdict = computeVerdict(applied.ledger.items);
+
+      const raised = [...applied.raised].sort(
+        (a, b) => SEVERITY_ORDER[a.item.severity] - SEVERITY_ORDER[b.item.severity],
+      );
       const inline: ReviewCommentInput[] = [];
-      const general: Finding[] = [];
-      for (const finding of sortFindings(submission.findings)) {
+      const general: Array<{ id: string; finding: Finding }> = [];
+      for (const { item, finding } of raised) {
         const anchor = anchorFor(finding, lines);
         if (anchor === null) {
-          general.push(finding);
+          general.push({ id: item.id, finding });
           continue;
         }
         inline.push({
@@ -565,56 +762,65 @@ export class ReviewService {
           ...(anchor.startLine === undefined
             ? {}
             : { start_line: anchor.startLine, start_side: "RIGHT" as const }),
-          body: renderFinding(finding),
+          body: renderFinding(item.id, finding),
         });
       }
-      const escalation =
-        verdict.verdict === "request_changes"
-          ? await this.escalate(review, pr, github)
-          : undefined;
-      const settings = await deps.settings();
-      // This review is not posted yet, so it is the one on top of the count.
-      const stopped =
-        verdict.verdict === "request_changes" &&
-        settings.stopAtRoundLimit &&
-        deps.store.consecutiveChangeRequests({ repo: review.repo, pr: review.pr }) + 1 >= settings.maxRounds;
-      const bodyFor = (generalFindings: readonly Finding[], inlineCount: number) =>
+      const roundLimit =
+        verdict.verdict === "request_changes" ? await this.roundLimit(review, pr, github) : undefined;
+      const bodyFor = (generalFindings: ReadonlyArray<{ id: string; finding: Finding }>, inlineCount: number) =>
         renderReviewBody({
-          submission,
+          mode,
+          ...(current.sinceSha === null ? {} : { sinceSha: current.sinceSha }),
+          summary: submission.summary,
+          ...(submission.scores === undefined ? {} : { scores: submission.scores }),
           verdict,
           reviewer: { providerId: review.providerId ?? "unknown", model: review.model ?? "unknown" },
           authorship: review.authorship ?? "unknown",
           headSha: review.sha,
+          items: applied.ledger.items,
           generalFindings,
           inlineCount,
-          ...(escalation === undefined ? {} : { escalation }),
-          ...(stopped ? { stoppedAfter: settings.maxRounds } : {}),
+          dismissed,
+          rejectedCount: applied.rejected.length,
+          suppressedCount: applied.suppressed.length,
+          ...(roundLimit === undefined ? {} : { roundLimit }),
         });
       // A human approval may have superseded this review while it was being prepared.
       if (deps.store.get(review.id)?.status !== "submitted") return;
       const event = verdict.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES";
-      let body = bodyFor(general, inline.length);
+      // Save as pending first, so the posted item ids are never handed out again and a restart
+      // mid-post can be reconciled with GitHub (settledLedger); undo if nothing was posted.
+      deps.store.saveLedger(key, { ...applied.ledger, pending: { reviewId: review.id, sha: review.sha, previous } });
+      const marker = `\n\n${reviewMarker(review.id)}`;
+      let body = bodyFor(general, inline.length) + marker;
       try {
-        await github.createReview(review.repo, review.pr, {
-          commitId: review.sha,
-          event,
-          body,
-          comments: inline,
-        });
-      } catch (error) {
-        if (!(error instanceof GitHubApiError) || error.status !== 422 || inline.length === 0) {
-          throw error;
+        try {
+          await github.createReview(review.repo, review.pr, {
+            commitId: review.sha,
+            event,
+            body,
+            comments: inline,
+          });
+        } catch (error) {
+          if (!(error instanceof GitHubApiError) || error.status !== 422 || inline.length === 0) {
+            throw error;
+          }
+          // GitHub refused an inline position: post everything in the body instead.
+          deps.log.warn(`review ${review.id}: inline comments rejected (${error.message}); retrying in body`);
+          body = bodyFor(raised.map(({ item, finding }) => ({ id: item.id, finding })), 0) + marker;
+          await github.createReview(review.repo, review.pr, {
+            commitId: review.sha,
+            event,
+            body,
+            comments: [],
+          });
         }
-        // GitHub refused an inline position: post everything in the body instead.
-        deps.log.warn(`review ${review.id}: inline comments rejected (${error.message}); retrying in body`);
-        body = bodyFor(sortFindings(submission.findings), 0);
-        await github.createReview(review.repo, review.pr, {
-          commitId: review.sha,
-          event,
-          body,
-          comments: [],
-        });
+      } catch (error) {
+        deps.store.saveLedger(key, previous);
+        throw error;
       }
+      // GitHub has the review: the new ledger is now the baseline.
+      deps.store.saveLedger(key, applied.ledger);
       await this.completeCheck(
         review,
         verdict.verdict === "approve" ? "success" : "failure",
@@ -628,48 +834,91 @@ export class ReviewService {
       deps.store.transition(review.id, "submitted", "posted", {
         detail: verdict.verdict,
         // Only a request GitHub accepted counts, so a failed one is retried next round.
-        ...(escalation !== undefined && escalation.requested.length > 0 ? { escalated: true } : {}),
+        ...(roundLimit !== undefined && roundLimit.requested.length > 0 ? { escalated: true } : {}),
       });
-      deps.log.info(`review ${review.id}: posted ${verdict.verdict}`);
+      // An approval resets the round count, so the pull request no longer needs a human.
+      if (verdict.verdict === "approve") await this.clearNeedsHuman(github, review.repo, review.pr);
+      deps.log.info(`review ${review.id}: posted ${mode} review: ${verdict.verdict}`);
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);
     }
   }
 
   /**
-   * Ask the configured humans to review when this change request reaches the
-   * round limit. Happens once per pull request; returns undefined otherwise.
+   * A pull request's ledger, safe to use as a baseline. A ledger left pending
+   * by a restart mid-post is checked against GitHub: kept if the review with
+   * its marker reached GitHub, rolled back otherwise. A failed check throws,
+   * so the review fails rather than trusting an unconfirmed baseline.
    */
-  private async escalate(
+  private async settledLedger(
+    github: GitHubClient,
+    key: { repo: string; pr: number },
+    botLogin: string,
+  ): Promise<Ledger | null> {
+    const ledger = this.deps.store.ledger(key);
+    if (ledger?.pending === undefined) return ledger;
+    const { pending, ...confirmed } = ledger;
+    const marker = reviewMarker(pending.reviewId);
+    const posted = (await github.listReviews(key.repo, key.pr)).some(
+      (posted) =>
+        posted.user?.login.toLowerCase() === botLogin &&
+        posted.commit_id === pending.sha &&
+        (posted.body ?? "").includes(marker),
+    );
+    const settled = posted ? confirmed : pending.previous;
+    this.deps.store.saveLedger(key, settled);
+    this.deps.log.warn(
+      `${key.repo}#${key.pr}: review ${pending.reviewId} was ${posted ? "posted" : "never posted"}; ledger ${posted ? "confirmed" : "rolled back"}`,
+    );
+    return settled;
+  }
+
+  /**
+   * At the round limit, label the pull request `needs-human`, say whether push
+   * reviews stop, and ask the configured humans to review (once per pull
+   * request; a refused request is retried on the next round). Returns
+   * undefined below the limit.
+   */
+  private async roundLimit(
     review: ReviewRecord,
     pr: PullRequest,
     github: GitHubClient,
-  ): Promise<Escalation | undefined> {
+  ): Promise<RoundLimit | undefined> {
     const { deps } = this;
     const settings = await deps.settings();
-    if (settings.humanReviewers.length === 0) return undefined;
     const key = { repo: review.repo, pr: review.pr };
     // This review is not posted yet, so it is the one on top of the count.
     const rounds = deps.store.consecutiveChangeRequests(key) + 1;
-    if (rounds < settings.maxRounds || deps.store.escalated(key)) return undefined;
+    if (rounds < settings.maxRounds) return undefined;
 
-    // GitHub refuses to request a review from the pull request's author.
-    const author = pr.user.login.toLowerCase();
     const requested: string[] = [];
     const failed: string[] = [];
-    for (const login of settings.humanReviewers) {
-      if (login.toLowerCase() === author) continue;
-      try {
-        await github.requestReviewer(review.repo, review.pr, login);
-        requested.push(login);
-      } catch (error) {
-        failed.push(login);
-        deps.log.warn(`review ${review.id}: could not request a review from ${login}: ${errorMessage(error)}`);
+    if (settings.humanReviewers.length > 0 && !deps.store.escalated(key)) {
+      // GitHub refuses to request a review from the pull request's author.
+      const author = pr.user.login.toLowerCase();
+      for (const login of settings.humanReviewers) {
+        if (login.toLowerCase() === author) continue;
+        try {
+          await github.requestReviewer(review.repo, review.pr, login);
+          requested.push(login);
+        } catch (error) {
+          failed.push(login);
+          deps.log.warn(`review ${review.id}: could not request a review from ${login}: ${errorMessage(error)}`);
+        }
       }
     }
-    if (requested.length === 0 && failed.length === 0) return undefined;
+    // Past the limit with pushes still reviewed, only a new reviewer request is news.
+    if (rounds > settings.maxRounds && requested.length === 0 && failed.length === 0) return undefined;
+
+    let label: string | null = NEEDS_HUMAN_LABEL;
+    try {
+      await github.addLabel(review.repo, review.pr, NEEDS_HUMAN_LABEL);
+    } catch (error) {
+      label = null;
+      deps.log.warn(`review ${review.id}: could not add the ${NEEDS_HUMAN_LABEL} label: ${errorMessage(error)}`);
+    }
     deps.log.info(`review ${review.id}: round limit reached; requested ${requested.join(", ") || "nobody"}`);
-    return { rounds, requested, failed };
+    return { rounds, stopped: settings.stopAtRoundLimit, label, requested, failed };
   }
 
   private async completeCheck(
@@ -758,7 +1007,7 @@ export class ReviewService {
           if (!review.nudged) {
             deps.store.update(review.id, { nudged: true });
             try {
-              await deps.threads.send(threadId, NUDGE_PROMPT);
+              await deps.threads.send(threadId, review.draft === null ? NUDGE_PROMPT : SKEPTIC_NUDGE_PROMPT);
             } catch (sendError) {
               await this.fail(review.id, `The reviewer ended without a result and could not be asked again: ${errorMessage(sendError)}`);
             }
