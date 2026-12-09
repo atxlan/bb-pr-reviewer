@@ -685,6 +685,7 @@ export class ReviewService {
         submission,
         disputed: current.disputed,
         pushLines,
+        duplicates: dismissed.flatMap(({ finding, reason }) => (reason === "duplicate" ? [finding] : [])),
       });
       const verdict = computeVerdict(applied.ledger.items);
 
@@ -776,6 +777,8 @@ export class ReviewService {
         // Only a request GitHub accepted counts, so a failed one is retried next round.
         ...(roundLimit !== undefined && roundLimit.requested.length > 0 ? { escalated: true } : {}),
       });
+      // An approval resets the round count, so the pull request no longer needs a human.
+      if (verdict.verdict === "approve") await this.clearNeedsHuman(github, review.repo, review.pr);
       deps.log.info(`review ${review.id}: posted ${mode} review: ${verdict.verdict}`);
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);

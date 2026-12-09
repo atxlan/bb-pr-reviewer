@@ -106,7 +106,7 @@ Losing the database means the next push gets a full review and starts a new ledg
 
 ### Skeptic pass
 
-Before a full review's findings are posted, the reviewer tries to dismiss each one. It is a second structured step in the same reviewer thread: `submit_pr_review` stores the draft and answers with the skeptic instructions and the numbered draft list; the thread then calls `submit_skeptic_pass` with the findings it dismisses. A dismissal must name one of four reasons, enforced by the tool schema: `do-not-flag` (the rulebook's "Do not flag" list), `unchanged-code` (code the PR does not change, unless the change breaks it), `misread`, or `duplicate`. "Not worth it" is not one of them, so it never drops a finding. Dismissed findings are listed, collapsed, in the review body. A full review with no findings skips the step.
+Before a full review's findings are posted, the reviewer tries to dismiss each one. It is a second structured step in the same reviewer thread: `submit_pr_review` stores the draft and answers with the skeptic instructions and the numbered draft list; the thread then calls `submit_skeptic_pass` with the findings it dismisses. A dismissal must name one of four reasons, enforced by the tool schema: `do-not-flag` (the rulebook's "Do not flag" list), `unchanged-code` (code the PR does not change, unless the change breaks it), `misread`, or `duplicate` (of another draft finding or an open ledger item). "Not worth it" is not one of them, so it never drops a finding. A dismissed duplicate that repeats a `fixed` item still reopens that item, so the skeptic cannot hide a regression. Dismissed findings are listed, collapsed, in the review body. A full review with no findings skips the step.
 
 Why the same thread rather than a second one: the reviewer already has the diff and the surrounding code loaded, which is what checking "unchanged code" or "misread" needs, and the review keeps one lifecycle (one thread, one timeout, one supersede, one nudge). A second thread would double the cost and the failure modes for a filter whose rules are mechanical. The independence a fresh thread would add comes instead from the role switch and from the closed list of reasons. A thread that stops after its draft is nudged once to finish the skeptic pass; if it stops again the review fails, so a draft is never posted unfiltered.
 
@@ -176,7 +176,7 @@ When a review that requests changes brings the count to `maxReviewRounds` (defau
 - with `stopAtRoundLimit` on (now the default), stops reviewing pushes, because agents that answer every review with another push can loop indefinitely;
 - says all of this in that review's body.
 
-While stopped, no check run is created for later commits, so the required check stays pending. An authorized `/review` or a human approval resets the count, removes the `needs-human` label, and lets push reviews resume. With `stopAtRoundLimit` off the bot keeps verifying pushes past the limit, and only a newly requested human reviewer is announced again.
+While stopped, no check run is created for later commits, so the required check stays pending. An authorized `/review` or a human approval resets the count, removes the `needs-human` label, and lets push reviews resume. The bot's own approval also removes the label. Reopening a PR or marking it ready again runs a full review even while stopped, but it does not reset the count. With `stopAtRoundLimit` off the bot keeps verifying pushes past the limit, and only a newly requested human reviewer is announced again.
 
 ## Gate
 

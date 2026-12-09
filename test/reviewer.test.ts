@@ -705,6 +705,37 @@ describe("ReviewService", () => {
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.title)).toEqual(["Guard"]);
     });
 
+    it("reopens a fixed item even when the skeptic dismisses its repeat as a duplicate", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      expect(t.checks[1]!.conclusion).toBe("success");
+      // A rebase drops the reviewed commit and brings the bug back.
+      t.state.ancestor = false;
+      await pushAt(SHA3);
+      const draft = await t.service.submit("thr_3", medium({ title: "Off by one again", sameAs: "R1" }));
+      expect(draft.message).toContain("F1 [medium] a.cs:2 `Correctness / bug` Off by one again (sameAs R1)");
+      await t.service.submitSkeptic("thr_3", { dismissals: [{ finding: 1, reason: "duplicate", explanation: "Same as R1." }] });
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([expect.objectContaining({ id: "R1", status: "open" })]);
+      expect(t.reviews[2]!.event).toBe("REQUEST_CHANGES");
+      expect(t.checks[2]!.conclusion).toBe("failure");
+    });
+
+    it("removes the needs-human label when the bot itself approves", async () => {
+      t.settings.maxRounds = 1;
+      await push();
+      await t.finish("thr_1", medium());
+      expect(t.state.labels.has("needs-human")).toBe(true);
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({}));
+      expect(t.state.labels.has("needs-human")).toBe(true);
+      await pushAt(SHA3);
+      await t.finish("thr_3", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      expect(t.checks[2]!.conclusion).toBe("success");
+      expect(t.state.labels.has("needs-human")).toBe(false);
+    });
+
     it("requires scores in a full review and nudges a thread that stops before the skeptic pass", async () => {
       await push();
       const { scores: _scores, ...noScores } = approve;

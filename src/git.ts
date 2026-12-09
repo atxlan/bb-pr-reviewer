@@ -124,6 +124,7 @@ export const realGit: GitRunner = {
   async diff(repoPath, from, to) {
     assertSha(from);
     assertSha(to);
-    return run(repoPath, ["diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", from, to]);
+    // Unquoted names, so they match GitHub's file names.
+    return run(repoPath, ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", from, to]);
   },
 };

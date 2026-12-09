@@ -144,6 +144,12 @@ export interface ApplyInput {
   disputed: readonly string[];
   /** Verify mode: lines the push changed that are also in the pull request diff. */
   pushLines: CommentableLines | null;
+  /**
+   * Findings the skeptic dismissed as duplicates. They never become new items,
+   * but one that repeats a fixed item still reopens it: a dismissal must not
+   * hide a regression.
+   */
+  duplicates?: readonly Finding[];
 }
 
 export interface ApplyResult {
@@ -185,6 +191,17 @@ export function applyReview(input: ApplyInput): ApplyResult {
     changed.add(item);
   }
 
+  const matchFor = (finding: Finding) =>
+    (finding.sameAs === undefined ? undefined : byId.get(finding.sameAs)) ??
+    items.find((item) => sameFinding(item, finding));
+  for (const finding of input.duplicates ?? []) {
+    const same = matchFor(finding);
+    if (same?.status === "fixed") {
+      same.status = "open";
+      changed.add(same);
+    }
+  }
+
   const raised: ApplyResult["raised"] = [];
   const rejected: Finding[] = [];
   const suppressed: Finding[] = [];
@@ -196,9 +213,7 @@ export function applyReview(input: ApplyInput): ApplyResult {
         continue;
       }
     }
-    const same =
-      (finding.sameAs === undefined ? undefined : byId.get(finding.sameAs)) ??
-      items.find((item) => sameFinding(item, finding));
+    const same = matchFor(finding);
     if (same !== undefined) {
       if (same.status === "disputed-dropped") {
         suppressed.push(finding);
@@ -245,7 +260,8 @@ export function addedLines(diff: string): CommentableLines {
       continue;
     }
     if (line.startsWith("+++ ")) {
-      const path = line.slice(4);
+      // git ends the name with a tab when it contains a space.
+      const path = line.slice(4).replace(/\t$/, "");
       if (path === "/dev/null") {
         current = null;
       } else {

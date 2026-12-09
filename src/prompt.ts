@@ -411,7 +411,8 @@ export function buildSkepticPrompt(findings: readonly Finding[]): string {
   const list = findings
     .map((finding, index) => {
       const where = finding.path === undefined ? "" : ` ${finding.path}${finding.line === undefined ? "" : `:${finding.line}`}`;
-      return `F${index + 1} [${finding.severity}]${where} \`${finding.rule}\` ${finding.title}`;
+      const same = finding.sameAs === undefined ? "" : ` (sameAs ${finding.sameAs})`;
+      return `F${index + 1} [${finding.severity}]${where} \`${finding.rule}\` ${finding.title}${same}`;
     })
     .join("\n");
   return [
@@ -424,7 +425,7 @@ export function buildSkepticPrompt(findings: readonly Finding[]): string {
     "- `do-not-flag`: it falls under the rulebook's \"Do not flag\" list.",
     "- `unchanged-code`: it is about code this pull request does not change, and the change does not break it.",
     "- `misread`: the code does not do what the finding says.",
-    "- `duplicate`: another draft finding or a ledger item already covers it.",
+    "- `duplicate`: another draft finding, or an open ledger item, already covers it. A finding that repeats a `fixed` ledger item is not a duplicate: the problem came back, so keep it (with `sameAs`).",
     "",
     "\"Not worth it\", \"minor\" or \"unlikely\" alone never dismiss a finding; if that is all you have, keep it (its severity already says how much it matters).",
     "",

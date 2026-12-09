@@ -268,6 +268,23 @@ describe("ledger", () => {
     expect(result.raised).toEqual([]);
   });
 
+  it("reopens a fixed item from a dismissed duplicate, but never adds one", () => {
+    const result = applyReview({
+      ledger: ledger([{ id: "R1", status: "fixed" }, { id: "R2" }]),
+      mode: "full",
+      headSha: "h".repeat(40),
+      submission: { summary: "x", findings: [] },
+      disputed: [],
+      pushLines: null,
+      duplicates: [finding({ title: "R1", sameAs: "R1" }), finding({ title: "Brand new" })],
+    });
+    expect(result.ledger.items.map((item) => [item.id, item.status])).toEqual([
+      ["R1", "open"],
+      ["R2", "open"],
+    ]);
+    expect(result.raised).toEqual([]);
+  });
+
   it("accepts a verify-round finding only if high or medium and on a line the push changed", () => {
     const pushLines = new Map([["a.cs", new Set([5])]]);
     const result = applyReview({
@@ -311,6 +328,11 @@ describe("ledger", () => {
       "+++ /dev/null",
       "@@ -1 +0,0 @@",
       "-x",
+      "diff --git a/x y.cs b/x y.cs",
+      "--- a/x y.cs\t",
+      "+++ b/x y.cs\t",
+      "@@ -0,0 +1 @@",
+      "+spaced",
       "diff --git a/n.cs b/n.cs",
       "new file mode 100644",
       "--- /dev/null",
@@ -319,7 +341,7 @@ describe("ledger", () => {
       "+fresh",
     ].join("\n");
     const lines = addedLines(diff);
-    expect([...lines.keys()]).toEqual(["a.cs", "n.cs"]);
+    expect([...lines.keys()]).toEqual(["a.cs", "x y.cs", "n.cs"]);
     expect([...lines.get("a.cs")!]).toEqual([3, 4, 12]);
     expect(intersectLines(lines, new Map([["a.cs", new Set([4, 5])]]))).toEqual(new Map([["a.cs", new Set([4])]]));
   });
