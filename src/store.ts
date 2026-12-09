@@ -46,6 +46,8 @@ export interface ReviewRecord {
   disputed: string[];
   /** A full review's draft submission, waiting for the skeptic pass. */
   draft: string | null;
+  /** This bot's open pre-ledger threads (`T3`) the first ledger review must account for. */
+  earlier: string[];
   detail: string | null;
   createdAt: number;
   updatedAt: number;
@@ -85,6 +87,7 @@ export const MIGRATIONS = [
   `ALTER TABLE reviews ADD COLUMN since_sha TEXT`,
   `ALTER TABLE reviews ADD COLUMN disputed TEXT`,
   `ALTER TABLE reviews ADD COLUMN draft TEXT`,
+  `ALTER TABLE reviews ADD COLUMN earlier TEXT`,
   `CREATE TABLE ledgers (
     repo TEXT NOT NULL,
     pr INTEGER NOT NULL,
@@ -116,6 +119,7 @@ interface Row {
   since_sha: string | null;
   disputed: string | null;
   draft: string | null;
+  earlier: string | null;
   detail: string | null;
   created_at: number;
   updated_at: number;
@@ -137,6 +141,7 @@ const COLUMNS: Record<string, string> = {
   sinceSha: "since_sha",
   disputed: "disputed",
   draft: "draft",
+  earlier: "earlier",
   detail: "detail",
   result: "result",
 };
@@ -160,7 +165,7 @@ export type ReviewPatch = Partial<
     | "draft"
     | "detail"
   >
-> & { result?: string; disputed?: string[] };
+> & { result?: string; disputed?: string[]; earlier?: string[] };
 
 function toRecord(row: Row): ReviewRecord {
   return {
@@ -185,6 +190,7 @@ function toRecord(row: Row): ReviewRecord {
     sinceSha: row.since_sha,
     disputed: row.disputed === null ? [] : (JSON.parse(row.disputed) as string[]),
     draft: row.draft,
+    earlier: row.earlier === null ? [] : (JSON.parse(row.earlier) as string[]),
     detail: row.detail,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

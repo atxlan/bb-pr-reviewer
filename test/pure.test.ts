@@ -2,14 +2,17 @@ import { parseLogins } from "../src/reviewer.js";
 import { createHmac, generateKeyPairSync, createVerify } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { mayTriggerReview, parseCodeownersUsers } from "../src/codeowners.js";
-import { anchorFor, commentableLines, rightSideLines } from "../src/diff.js";
+import { addedSideLines, anchorFor, commentableLines, pullAddedLines, rightSideLines } from "../src/diff.js";
 import { createAppJwt, GitHubApp, parsePrivateKey } from "../src/github.js";
 import {
   addedLines,
   applyReview,
   chooseMode,
+  collectDiscussion,
   collectDisputes,
+  earlierFindingThreads,
   intersectLines,
+  unaccountedThreads,
   parseDispute,
   parseItemId,
   settleRuling,
@@ -63,6 +66,13 @@ describe("diff", () => {
 
   it("lists new-side lines inside hunks", () => {
     expect([...rightSideLines(patch)]).toEqual([10, 11, 12, 13, 41, 42]);
+  });
+
+  it("separates the lines a patch adds from its context lines", () => {
+    expect([...addedSideLines("@@ -1,2 +1,3 @@\n a\n+b\n c")]).toEqual([2]);
+    expect(pullAddedLines([{ filename: "a.cs", patch: "@@ -5,0 +6,2 @@\n+x\n+y" }, { filename: "bin" }])).toEqual(
+      new Map([["a.cs", new Set([6, 7])]]),
+    );
   });
 
   it("anchors findings only on commentable lines", () => {
@@ -310,6 +320,47 @@ describe("ledger", () => {
     expect(
       applyReview({ ledger: null, mode: "verify", headSha: "h", submission: { summary: "x", findings: [finding()] }, disputed: [], pushLines: null }).raised,
     ).toEqual([]);
+  });
+
+  it("finds pre-ledger bot threads and the ones a submission leaves unaccounted for", () => {
+    const threads = [
+      { rootByBot: true, resolved: false, comments: [{ body: "**[high]** x" }] },
+      { rootByBot: true, resolved: true, comments: [{ body: "**[high]** resolved" }] },
+      { rootByBot: true, resolved: false, comments: [{ body: "**R1** **[high]** has an id" }] },
+      { rootByBot: false, resolved: false, comments: [{ body: "a person" }] },
+      { rootByBot: true, resolved: false, comments: [{ body: "**[low]** y" }] },
+    ];
+    expect(earlierFindingThreads(threads)).toEqual(["T1", "T5"]);
+    expect(
+      unaccountedThreads(["T1", "T5", "T7"], {
+        summary: "x",
+        findings: [finding({ carriedFrom: "T1" })],
+        earlierThreads: [{ thread: "T5", status: "fixed", note: "done" }],
+      }),
+    ).toEqual(["T7"]);
+  });
+
+  it("collects non-dispute replies on open items as discussion only", () => {
+    const l = ledger([{ id: "R1" }, { id: "R2", status: "fixed" }]);
+    const thread = (root: string, ...replies: Array<[string, string, boolean?]>) => ({
+      rootByBot: true,
+      comments: [
+        { author: "bot", authorIsBot: true, body: root },
+        ...replies.map(([author, body, bot]) => ({ author, authorIsBot: bot === true, body })),
+      ],
+    });
+    const discussion = collectDiscussion(
+      [
+        thread("**R1** x", ["alice", "I disagree"], ["alice", "dispute: misread"], ["ci", "beep", true], ["bob", "dispute: not allowed to"]),
+        thread("**R2** x", ["alice", "on a fixed item"]),
+      ],
+      l,
+      (reply) => reply.author === "alice" && parseDispute(reply.body) !== null,
+    );
+    expect(discussion).toEqual([
+      { itemId: "R1", author: "alice", body: "I disagree" },
+      { itemId: "R1", author: "bob", body: "dispute: not allowed to" },
+    ]);
   });
 
   it("reads the lines a push added from git diff -U0, skipping deleted files", () => {
@@ -642,7 +693,7 @@ describe("prompt", () => {
     expect(prompt).toContain("one entry per open ledger item (R1)");
     expect(prompt).toContain("R1 disputed by alice:");
     expect(prompt.match(/<\/disputes-abc123>/g)).toHaveLength(1);
-    expect(prompt).toContain("it must be `high` or `medium` and point at a line this push changed");
+    expect(prompt).toContain("it must be `high` or `medium` and point at a line this push added");
     expect(prompt).not.toContain("## Existing review threads");
     expect(prompt).not.toContain("submit_skeptic_pass");
   });
@@ -652,7 +703,7 @@ describe("prompt", () => {
       ...base,
       ledger: [{ id: "R1", severity: "medium", rule: "A / b", title: "Dropped", body: "B", status: "disputed-dropped" }],
     });
-    expect(prompt).toContain("never raise a closed item again");
+    expect(prompt).toContain("`disputed-dropped` items are closed for good");
     expect(prompt).toContain("R1 [medium] [disputed-dropped]");
     expect(prompt).toContain("submit_skeptic_pass");
     expect(prompt).not.toContain("`items`:");

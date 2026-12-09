@@ -25,6 +25,7 @@ const scoreSchema = z.object({
 });
 
 const ITEM_ID = z.string().regex(/^R\d+$/);
+const THREAD_ID = z.string().regex(/^T\d+$/);
 
 export const severitySchema = z.enum(["high", "medium", "low"]);
 export type Severity = z.infer<typeof severitySchema>;
@@ -65,7 +66,10 @@ export const findingSchema = z.object({
     .optional()
     .describe("First line of a multi-line range in the new version of the file"),
   sameAs: ITEM_ID.optional().describe(
-    "The ledger item id (`R3`) this finding repeats, if any. A repeat of an open item adds nothing; a repeat of a fixed item reopens it; a dropped item stays dropped.",
+    "The ledger item id (`R3`) this finding repeats, if any. A repeat of an open item adds nothing; a repeat of a fixed item reopens it (a regression); a dropped item stays dropped.",
+  ),
+  carriedFrom: THREAD_ID.optional().describe(
+    "The earlier review thread (`T3`) this finding carries into the ledger, when the prompt asks you to carry over findings posted before the ledger existed.",
   ),
 });
 
@@ -107,6 +111,17 @@ export const submissionSchema = z.object({
     .max(200)
     .optional()
     .describe("A ruling on each dispute you were given"),
+  earlierThreads: z
+    .array(
+      z.object({
+        thread: THREAD_ID,
+        status: z.enum(["fixed", "wrong"]),
+        note: z.string().trim().min(1).max(1000),
+      }),
+    )
+    .max(200)
+    .optional()
+    .describe("For each earlier finding thread you were asked about and did not carry over: why it no longer applies"),
 });
 
 export type Finding = z.infer<typeof findingSchema>;
@@ -140,7 +155,8 @@ export function applySkeptic(
   const dismissed: Array<{ finding: Finding; reason: string; explanation: string }> = [];
   findings.forEach((finding, index) => {
     const dismissal = byNumber.get(index + 1);
-    if (dismissal === undefined) kept.push(finding);
+    // A finding carried over from an earlier thread is not a duplicate of that thread.
+    if (dismissal === undefined || (dismissal.reason === "duplicate" && finding.carriedFrom !== undefined)) kept.push(finding);
     else dismissed.push({ finding, reason: dismissal.reason, explanation: dismissal.explanation });
   });
   return { kept, dismissed };
@@ -183,13 +199,14 @@ export function sanitizeBlock(text: string): string {
 /** Starts with the item id in bold, which `parseItemId` reads back from the thread. */
 export function renderFinding(id: string, finding: Finding): string {
   const rule = finding.rule === "" ? "" : ` \`${sanitizeInline(finding.rule).replace(/`/g, "'")}\``;
-  return `**${id}** **[${finding.severity}]**${rule} **${sanitizeInline(finding.title)}**\n\n${sanitizeBlock(finding.body)}`;
+  const carried = finding.carriedFrom === undefined ? "" : "\n\n_Carried over from an earlier review thread into the findings ledger._";
+  return `**${id}** **[${finding.severity}]**${rule} **${sanitizeInline(finding.title)}**\n\n${sanitizeBlock(finding.body)}${carried}`;
 }
 
 export const DISPUTE_HINT =
-  "To dispute a finding, reply on its thread with a line starting `dispute:` and the reason " +
+  "**To dispute a blocking finding**, reply on its thread with a line starting `dispute: <reason>` " +
   "(a \"Do not flag\" clause, code the pull request does not change, a misread, or a duplicate). " +
-  "The next review rules on it once.";
+  "The next review (a push or `/review`) rules on it once. Replies without the `dispute:` prefix are read as discussion only.";
 
 export interface RoundLimit {
   /** Reviews in a row that requested changes, this one included. */
@@ -292,6 +309,7 @@ export function renderReviewBody(input: ReviewBodyInput): string {
       lines.push(`| ${item.id} | ${item.severity} | ${status} | ${sanitizeInline(item.title)}${where} |`);
     }
     lines.push("");
+    if (verdict.verdict === "request_changes") lines.push(DISPUTE_HINT, "");
   } else {
     lines.push("No findings.", "");
   }
@@ -329,8 +347,7 @@ export function renderReviewBody(input: ReviewBodyInput): string {
     "---",
     `Reviewer: \`${input.reviewer.providerId}\` / \`${input.reviewer.model}\`. ` +
       `Authorship: ${input.authorship}. Reviewed at \`${input.headSha.slice(0, 12)}\`. ` +
-      "Comment `/review` for a full review. " +
-      DISPUTE_HINT,
+      "Comment `/review` for a full review.",
   );
   return lines.join("\n");
 }

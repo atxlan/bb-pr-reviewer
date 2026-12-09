@@ -65,6 +65,12 @@ export interface PullRequest {
   base: { sha: string; ref: string; repo: { full_name: string; default_branch: string } };
 }
 
+export interface PullReview {
+  user: { login: string } | null;
+  commit_id: string | null;
+  body: string | null;
+}
+
 export interface PullCommit {
   sha: string;
   commit: { message: string };
@@ -519,6 +525,11 @@ export class GitHubApp {
       if (error instanceof GitHubApiError && error.status === 404) return "none";
       throw error;
     }
+  }
+
+  /** Every review on a pull request, oldest first. */
+  listReviews(fullName: string, number: number): Promise<PullReview[]> {
+    return this.paginate(fullName, `${this.repoPath(fullName)}/pulls/${number}/reviews`, 10);
   }
 
   /** Post a comment on a pull request's conversation. Needs Pull requests (write). */

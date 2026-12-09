@@ -32,7 +32,38 @@ export function rightSideLines(patch: string): Set<number> {
   return lines;
 }
 
+/** Line numbers on the new side of a patch that the patch adds (`+` lines only, no context). */
+export function addedSideLines(patch: string): Set<number> {
+  const lines = new Set<number>();
+  let next: number | null = null;
+  for (const line of patch.split("\n")) {
+    const header = HUNK_HEADER.exec(line);
+    if (header?.[1] !== undefined) {
+      next = Number.parseInt(header[1], 10);
+      continue;
+    }
+    if (next === null) continue;
+    if (line.startsWith("+")) {
+      lines.add(next);
+      next += 1;
+    } else if (line.startsWith(" ")) {
+      next += 1;
+    }
+  }
+  return lines;
+}
+
 export type CommentableLines = Map<string, Set<number>>;
+
+/** Lines each file's patch adds: what the pull request itself wrote, without context. */
+export function pullAddedLines(files: readonly PullFile[]): CommentableLines {
+  const result: CommentableLines = new Map();
+  for (const file of files) {
+    if (file.patch === undefined) continue;
+    result.set(file.filename, addedSideLines(file.patch));
+  }
+  return result;
+}
 
 export function commentableLines(files: readonly PullFile[]): CommentableLines {
   const result: CommentableLines = new Map();

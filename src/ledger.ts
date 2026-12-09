@@ -25,6 +25,12 @@ export interface Ledger {
   /** The number the next item gets. */
   nextId: number;
   items: LedgerItem[];
+  /**
+   * Set while a review that produced this ledger is being posted. Until it is
+   * confirmed on GitHub the ledger is not a baseline: `previous` is what to
+   * roll back to if the post never arrived (a restart mid-post).
+   */
+  pending?: { reviewId: number; sha: string; previous: Ledger | null };
 }
 
 export type ReviewMode = "full" | "verify";
@@ -110,6 +116,60 @@ export function collectDisputes(
     }
   }
   return [...disputes.values()];
+}
+
+export interface Discussion {
+  itemId: string;
+  author: string;
+  body: string;
+}
+
+/**
+ * Replies on open items' threads that are not disputes: a reply without the
+ * `dispute:` prefix, or from someone who may not dispute. They are context for
+ * the reviewer, never a ruling. Newest last, at most `perItem` per item.
+ */
+export function collectDiscussion(
+  threads: readonly DisputeThread[],
+  ledger: Ledger | null,
+  isDispute: (reply: { author: string; body: string }) => boolean,
+  perItem = 3,
+): Discussion[] {
+  if (ledger === null) return [];
+  const open = new Set(ledger.items.filter(isOpen).map((item) => item.id));
+  const result: Discussion[] = [];
+  for (const thread of threads) {
+    const [root, ...replies] = thread.comments;
+    if (!thread.rootByBot || root === undefined) continue;
+    const itemId = parseItemId(root.body);
+    if (itemId === null || !open.has(itemId)) continue;
+    const discussion = replies.filter((reply) => !reply.authorIsBot && !isDispute(reply));
+    for (const reply of discussion.slice(-perItem)) {
+      result.push({ itemId, author: reply.author, body: reply.body });
+    }
+  }
+  return result;
+}
+
+/**
+ * This bot's open review threads from before the ledger existed: started by
+ * the bot, unresolved, and without an item id. Their labels (`T3`) match the
+ * prompt's thread index (1-based, oldest first).
+ */
+export function earlierFindingThreads(threads: ReadonlyArray<{ rootByBot: boolean; resolved: boolean; comments: ReadonlyArray<{ body: string }> }>): string[] {
+  return threads.flatMap((thread, index) => {
+    const root = thread.comments[0];
+    return thread.rootByBot && !thread.resolved && root !== undefined && parseItemId(root.body) === null ? [`T${index + 1}`] : [];
+  });
+}
+
+/** Earlier threads a full review neither carried into the ledger nor explained away. */
+export function unaccountedThreads(earlier: readonly string[], submission: Submission): string[] {
+  const covered = new Set([
+    ...submission.findings.flatMap((finding) => (finding.carriedFrom === undefined ? [] : [finding.carriedFrom])),
+    ...(submission.earlierThreads ?? []).map((entry) => entry.thread),
+  ]);
+  return earlier.filter((label) => !covered.has(label));
 }
 
 export type Ruling = "upheld" | "dropped" | "tie";

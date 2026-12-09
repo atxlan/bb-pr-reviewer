@@ -50,13 +50,19 @@ Finished reviewer threads are archived, not deleted.
   open and rules on disputes. A new finding survives only if it is high or
   medium and on a line the push changed. If the reviewed commit is no longer in
   the head's history (force-push, rebase), the push gets a full review.
+- On a pull request reviewed before the ledger existed, the first full review
+  must carry the bot's open earlier findings into the ledger or explain each.
+- The verdict rule lives in the plugin's prompt and overrides the target
+  rubric's pass rule.
+- If the plugin restarted while posting, the next review checks GitHub for the
+  posted review before trusting the ledger, and rolls it back if it is missing.
 - The plugin computes the verdict from the ledger: changes are requested only
   while a high or medium item is open. Lows never block; the three rubric
   scores are informational.
 - A dispute is a reply on a finding's thread with a line starting `dispute:`,
   from the author, a CODEOWNERS user, or a `reviewCommandUsers` user. The next
   review rules on it once: upheld, dropped (never raised again), or tie (high
-  and medium stay, low goes).
+  and medium stay, low goes). A reply without the prefix is discussion only.
 - After `maxReviewRounds` change requests in a row (the full review plus the
   verify rounds), the pull request is labelled `needs-human`,
   `humanReviewers` are requested, and pushes are no longer reviewed. A `/review`

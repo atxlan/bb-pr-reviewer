@@ -11,7 +11,7 @@ import {
   type TrailerPatterns,
 } from "./authorship.js";
 import { CODEOWNERS_PATHS, mayTriggerReview, parseCodeownersUsers } from "./codeowners.js";
-import { anchorFor, commentableLines, type CommentableLines } from "./diff.js";
+import { anchorFor, commentableLines, pullAddedLines, type CommentableLines } from "./diff.js";
 import type { GitRunner } from "./git.js";
 import {
   GitHubApiError,
@@ -24,8 +24,13 @@ import {
   addedLines,
   applyReview,
   chooseMode,
+  collectDiscussion,
   collectDisputes,
+  earlierFindingThreads,
   intersectLines,
+  parseDispute,
+  unaccountedThreads,
+  type Ledger,
 } from "./ledger.js";
 import {
   buildPrompt,
@@ -109,6 +114,7 @@ export type GitHubClient = Pick<
   | "createCheckRun"
   | "completeCheckRun"
   | "createReview"
+  | "listReviews"
   | "requestReviewer"
   | "addLabel"
   | "removeLabel"
@@ -180,6 +186,11 @@ const CHECK_TEXT_LIMIT = 60_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Hidden in each posted review body, so a restart can tell whether a review reached GitHub. */
+function reviewMarker(reviewId: number): string {
+  return `<!-- bb-review:${reviewId} -->`;
 }
 
 function isFork(pr: PullRequest): boolean {
@@ -492,7 +503,7 @@ export class ReviewService {
         ? null
         : await github.getFileText(repo, settings.rulebookPath, defaultBranch);
     const botLogin = `${(await github.appSlug()).toLowerCase()}[bot]`;
-    const ledger = deps.store.ledger({ repo, pr: pr.number });
+    const ledger = await this.settledLedger(github, { repo, pr: pr.number }, botLogin);
     const rawThreads = await github.listReviewThreads(repo, pr.number);
     const threads: PromptThread[] = rawThreads.map(
       (thread) => ({
@@ -533,21 +544,29 @@ export class ReviewService {
     deps.log.info(`review ${review.id}: ${mode} review: ${why}`);
 
     // Disputes come from people who may run `/review`, on this bot's own finding threads.
+    // Any other reply on an open item is discussion: context for the reviewer, never a ruling.
     let disputes: ReturnType<typeof collectDisputes> = [];
-    if (ledger?.items.some((item) => item.status === "open") === true) {
+    let discussion: ReturnType<typeof collectDiscussion> = [];
+    if (ledger?.items.some((item) => item.status === "open" || item.status === "disputed-upheld") === true) {
       const codeowners = await this.codeowners(github, repo, defaultBranch);
       const allowed = new Set(settings.reviewCommandUsers.map((login) => login.toLowerCase()));
-      disputes = collectDisputes(
-        rawThreads.map((thread, index) => ({ rootByBot: threads[index]!.rootByBot, comments: thread.comments })),
+      const mayDispute = (login: string) =>
+        mayTriggerReview({ commenter: login, prAuthor: pr.user.login, codeowners, allowed });
+      const disputeThreads = rawThreads.map((thread, index) => ({ rootByBot: threads[index]!.rootByBot, comments: thread.comments }));
+      disputes = collectDisputes(disputeThreads, ledger, mayDispute);
+      discussion = collectDiscussion(
+        disputeThreads,
         ledger,
-        (login) =>
-        mayTriggerReview({ commenter: login, prAuthor: pr.user.login, codeowners, allowed }),
+        (reply) => mayDispute(reply.author) && parseDispute(reply.body) !== null,
       );
     }
+    // The first ledger-backed review must account for this bot's open findings from before the ledger.
+    const earlier = mode === "full" && ledger === null ? earlierFindingThreads(threads) : [];
     deps.store.update(review.id, {
       mode,
       ...(mode === "verify" && ledger !== null ? { sinceSha: ledger.reviewedSha } : {}),
       disputed: disputes.map((dispute) => dispute.itemId),
+      earlier,
     });
 
     const prompt = buildPrompt({
@@ -571,6 +590,8 @@ export class ReviewService {
       ...(mode === "verify" && ledger !== null ? { sinceSha: ledger.reviewedSha } : {}),
       ledger: ledger?.items ?? [],
       disputes,
+      discussion,
+      earlierThreads: earlier,
     });
     const thread = await deps.threads.spawn({
       projectId: review.projectId,
@@ -606,6 +627,15 @@ export class ReviewService {
     }
     if (review.mode === "full" && submission.scores === undefined) {
       return { ok: false, message: "A full review needs `scores` for every criterion. Submit again with them." };
+    }
+    const missing = review.mode === "full" ? unaccountedThreads(review.earlier, submission) : [];
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        message:
+          `Account for every earlier finding thread you were asked about (${missing.join(", ")}): ` +
+          "carry each one that still applies into `findings` with `carriedFrom`, or list it in `earlierThreads` as `fixed` or `wrong` with a note. Submit again.",
+      };
     }
     if (review.mode === "full" && submission.findings.length > 0) {
       // Conditional on still running, so a superseded review cannot take a draft.
@@ -668,16 +698,23 @@ export class ReviewService {
 
       const current = deps.store.get(review.id) ?? review;
       const mode = current.mode ?? "full";
-      const lines = commentableLines(await github.listPullFiles(review.repo, review.pr));
+      const files = await github.listPullFiles(review.repo, review.pr);
+      // Where inline comments may go (including context lines).
+      const lines = commentableLines(files);
       let pushLines: CommentableLines | null = null;
       if (mode === "verify") {
         if (current.sinceSha === null || current.repoPath === null) {
           throw new Error("a verify-only round lost the commit it compares with");
         }
-        // Lines the push added that are also part of the pull request (not a merged-in base change).
-        pushLines = intersectLines(addedLines(await deps.git.diff(current.repoPath, current.sinceSha, review.sha)), lines);
+        // Lines the push added that the pull request itself adds. Context lines in the PR patch
+        // are excluded: after a merge of the base branch they can be base-branch code.
+        pushLines = intersectLines(
+          addedLines(await deps.git.diff(current.repoPath, current.sinceSha, review.sha)),
+          pullAddedLines(files),
+        );
       }
-      const previous = deps.store.ledger(key);
+      const botLogin = `${(await github.appSlug()).toLowerCase()}[bot]`;
+      const previous = await this.settledLedger(github, key, botLogin);
       const applied = applyReview({
         ledger: previous,
         mode,
@@ -733,9 +770,11 @@ export class ReviewService {
       // A human approval may have superseded this review while it was being prepared.
       if (deps.store.get(review.id)?.status !== "submitted") return;
       const event = verdict.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES";
-      // Save first so the posted item ids are never handed out again; undo if nothing was posted.
-      deps.store.saveLedger(key, applied.ledger);
-      let body = bodyFor(general, inline.length);
+      // Save as pending first, so the posted item ids are never handed out again and a restart
+      // mid-post can be reconciled with GitHub (settledLedger); undo if nothing was posted.
+      deps.store.saveLedger(key, { ...applied.ledger, pending: { reviewId: review.id, sha: review.sha, previous } });
+      const marker = `\n\n${reviewMarker(review.id)}`;
+      let body = bodyFor(general, inline.length) + marker;
       try {
         try {
           await github.createReview(review.repo, review.pr, {
@@ -750,7 +789,7 @@ export class ReviewService {
           }
           // GitHub refused an inline position: post everything in the body instead.
           deps.log.warn(`review ${review.id}: inline comments rejected (${error.message}); retrying in body`);
-          body = bodyFor(raised.map(({ item, finding }) => ({ id: item.id, finding })), 0);
+          body = bodyFor(raised.map(({ item, finding }) => ({ id: item.id, finding })), 0) + marker;
           await github.createReview(review.repo, review.pr, {
             commitId: review.sha,
             event,
@@ -762,6 +801,8 @@ export class ReviewService {
         deps.store.saveLedger(key, previous);
         throw error;
       }
+      // GitHub has the review: the new ledger is now the baseline.
+      deps.store.saveLedger(key, applied.ledger);
       await this.completeCheck(
         review,
         verdict.verdict === "approve" ? "success" : "failure",
@@ -783,6 +824,35 @@ export class ReviewService {
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);
     }
+  }
+
+  /**
+   * A pull request's ledger, safe to use as a baseline. A ledger left pending
+   * by a restart mid-post is checked against GitHub: kept if the review with
+   * its marker reached GitHub, rolled back otherwise. A failed check throws,
+   * so the review fails rather than trusting an unconfirmed baseline.
+   */
+  private async settledLedger(
+    github: GitHubClient,
+    key: { repo: string; pr: number },
+    botLogin: string,
+  ): Promise<Ledger | null> {
+    const ledger = this.deps.store.ledger(key);
+    if (ledger?.pending === undefined) return ledger;
+    const { pending, ...confirmed } = ledger;
+    const marker = reviewMarker(pending.reviewId);
+    const posted = (await github.listReviews(key.repo, key.pr)).some(
+      (posted) =>
+        posted.user?.login.toLowerCase() === botLogin &&
+        posted.commit_id === pending.sha &&
+        (posted.body ?? "").includes(marker),
+    );
+    const settled = posted ? confirmed : pending.previous;
+    this.deps.store.saveLedger(key, settled);
+    this.deps.log.warn(
+      `${key.repo}#${key.pr}: review ${pending.reviewId} was ${posted ? "posted" : "never posted"}; ledger ${posted ? "confirmed" : "rolled back"}`,
+    );
+    return settled;
   }
 
   /**

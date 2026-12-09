@@ -72,6 +72,11 @@ function setup() {
     pushDiff: "diff --git a/a.cs b/a.cs\n--- a/a.cs\n+++ b/a.cs\n@@ -2,0 +2 @@\n+b\n",
     labels: new Set<string>(),
     failReview: false,
+    failListReviews: false,
+    /** Reviews on GitHub that this fake did not post itself (for example before a restart). */
+    extraReviews: [] as Array<{ user: { login: string }; commit_id: string; body: string }>,
+    /** The PR's own patch for a.cs: line 2 is added, lines 1 and 3 are context. */
+    prPatch: "@@ -1,2 +1,3 @@\n a\n+b\n c",
     diffFails: false,
     permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
@@ -83,7 +88,14 @@ function setup() {
     getPull: async () => structuredClone(state.pr),
     listPullCommits: async () =>
       state.commits.map((message, index) => ({ sha: `c${index}`, commit: { message }, parents: [{}] })),
-    listPullFiles: async () => [{ filename: "a.cs", status: "modified", patch: "@@ -1,2 +1,3 @@\n a\n+b\n c" }],
+    listPullFiles: async () => [{ filename: "a.cs", status: "modified", patch: state.prPatch }],
+    listReviews: async () => {
+      if (state.failListReviews) throw new GitHubApiError(502, "GET", "/reviews", "Bad gateway");
+      return [
+        ...state.extraReviews,
+        ...reviews.map((review) => ({ user: { login: "bb-review[bot]" }, commit_id: review.commitId, body: review.body })),
+      ];
+    },
     listReviewThreads: async () => state.threads,
     appSlug: async () => "bb-review",
     getFileText: async (_repo, path) => state.files.get(path) ?? null,
@@ -957,6 +969,177 @@ describe("ReviewService", () => {
         expect(await t.service.mirrorApproval({ repo: "o/r", number: 7, sha: SHA3, approver: "owner" })).toMatchObject({ status: "approved" });
         expect(t.state.labels.has("needs-human")).toBe(false);
         expect(await pushAt(SHA4)).toMatchObject({ status: "started" });
+      });
+    });
+
+    describe("review feedback (PR #1)", () => {
+      it("reopens a fixed item a verify round reports as a regression with sameAs", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        expect(t.checks[1]!.conclusion).toBe("success");
+        await pushAt(SHA3);
+        const prompt = t.spawned[2]!.prompt;
+        expect(prompt).toContain("reintroduces is a regression: submit it as a finding with `sameAs`");
+        expect(prompt).toContain("`disputed-dropped` items are closed for good");
+        expect(prompt).not.toContain("never raise a closed item again");
+        await t.finish("thr_3", verifyResult({ findings: medium({ title: "Back again", sameAs: "R1" }).findings }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([expect.objectContaining({ id: "R1", status: "open" })]);
+        expect(t.checks[2]!.conclusion).toBe("failure");
+      });
+
+      it("ignores a verify finding on a line that is only context in the PR patch (merged-in base code)", async () => {
+        await push();
+        await t.finish("thr_1", approve);
+        // The push (a merge of main) adds line 3, which the PR patch shows as unchanged context.
+        t.state.pushDiff = "diff --git a/a.cs b/a.cs\n--- a/a.cs\n+++ b/a.cs\n@@ -2,0 +3 @@\n+c\n";
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ findings: medium({ line: 3 }).findings }));
+        expect(t.reviews[1]!.event).toBe("APPROVE");
+        expect(t.reviews[1]!.body).toContain("1 new finding(s) were not added");
+        // The same push line, once the PR patch adds it, is accepted.
+        t.state.prPatch = "@@ -1,2 +1,4 @@\n a\n+b\n+c\n d";
+        await pushAt(SHA3);
+        await t.finish("thr_3", verifyResult({ findings: medium({ line: 3 }).findings }));
+        expect(t.reviews[2]!.event).toBe("REQUEST_CHANGES");
+      });
+
+      describe("findings from before the ledger", () => {
+        const legacy = (resolved = false): ReviewThread => ({
+          path: "a.cs",
+          line: 2,
+          isResolved: resolved,
+          isOutdated: false,
+          comments: [{ author: "bb-review[bot]", authorIsBot: true, body: "**[high]** `Netcode / authority` **Guard**\n\nMissing.", createdAt: "2026-01-01T00:00:00Z" }],
+        });
+
+        it("makes the first ledger review carry still-valid earlier findings into the ledger", async () => {
+          t.state.threads = [legacy(), legacy(true)];
+          await push();
+          expect(t.store.get(1)!.earlier).toEqual(["T1"]);
+          expect(t.spawned[0]!.prompt).toContain("Exception: findings from before the ledger (T1)");
+          // Mentioning it only in a rationale is refused.
+          const refused = await t.service.submit("thr_1", approve);
+          expect(refused).toMatchObject({ ok: false, message: expect.stringContaining("T1") });
+          const carried = submissionSchema.parse({ ...failing, findings: [{ ...failing.findings[0], carriedFrom: "T1" }] });
+          // A skeptic "duplicate" of its own earlier thread does not drop a carried finding.
+          expect(await t.service.submit("thr_1", carried)).toMatchObject({ ok: true, message: expect.stringContaining("(carriedFrom T1)") });
+          await t.service.submitSkeptic("thr_1", {
+            dismissals: [{ finding: 1, reason: "duplicate", explanation: "T1 already says this." }],
+          });
+          expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([expect.objectContaining({ id: "R1", severity: "high", status: "open" })]);
+          expect(t.reviews[0]!.comments[0]).toMatchObject({ body: expect.stringContaining("Carried over from an earlier review thread") });
+          expect(t.checks[0]!.conclusion).toBe("failure");
+        });
+
+        it("accepts an earlier finding explained as fixed, and asks only the first ledger review", async () => {
+          t.state.threads = [legacy()];
+          await push();
+          await t.finish("thr_1", submissionSchema.parse({ ...approve, earlierThreads: [{ thread: "T1", status: "fixed", note: "Guard added." }] }));
+          expect(t.checks[0]!.conclusion).toBe("success");
+          t.state.pr.head.sha = SHA2;
+          await t.service.requestReview({ repo: "o/r", number: 7, trigger: "command", commenter: "author" });
+          expect(t.store.get(2)!.earlier).toEqual([]);
+          expect(t.spawned[1]!.prompt).not.toContain("Exception: findings from before the ledger");
+        });
+      });
+
+      describe("a restart between saving the ledger and posting", () => {
+        const crashAfterSave = (pendingReviewId: number) => {
+          const confirmed = t.store.ledger({ repo: "o/r", pr: 7 })!;
+          t.store.saveLedger({ repo: "o/r", pr: 7 }, {
+            reviewedSha: SHA2,
+            nextId: 3,
+            items: [...confirmed.items, { id: "R2", severity: "high", rule: "", title: "Unposted", body: "b", status: "open" }],
+            pending: { reviewId: pendingReviewId, sha: SHA2, previous: confirmed },
+          });
+          return confirmed;
+        };
+
+        it("rolls the baseline back when the review never reached GitHub", async () => {
+          await push();
+          await t.finish("thr_1", medium());
+          const confirmed = crashAfterSave(99);
+          await pushAt(SHA3);
+          expect(t.store.get(2)).toMatchObject({ mode: "verify", sinceSha: SHA1 });
+          expect(t.store.ledger({ repo: "o/r", pr: 7 })).toEqual(confirmed);
+        });
+
+        it("keeps the baseline when the review did reach GitHub", async () => {
+          await push();
+          await t.finish("thr_1", medium());
+          crashAfterSave(99);
+          t.state.extraReviews = [{ user: { login: "bb-review[bot]" }, commit_id: SHA2, body: "review\n\n<!-- bb-review:99 -->" }];
+          await pushAt(SHA3);
+          expect(t.store.get(2)).toMatchObject({ mode: "verify", sinceSha: SHA2 });
+          const ledger = t.store.ledger({ repo: "o/r", pr: 7 })!;
+          expect(ledger.pending).toBeUndefined();
+          expect(ledger.items.map((item) => item.id)).toEqual(["R1", "R2"]);
+        });
+
+        it("does not trust a marker from someone else or on another commit", async () => {
+          await push();
+          await t.finish("thr_1", medium());
+          crashAfterSave(99);
+          t.state.extraReviews = [
+            { user: { login: "author" }, commit_id: SHA2, body: "<!-- bb-review:99 -->" },
+            { user: { login: "bb-review[bot]" }, commit_id: SHA3, body: "<!-- bb-review:99 -->" },
+          ];
+          await pushAt(SHA3);
+          expect(t.store.get(2)!.sinceSha).toBe(SHA1);
+        });
+
+        it("fails the review when GitHub cannot confirm the pending post", async () => {
+          await push();
+          await t.finish("thr_1", medium());
+          crashAfterSave(99);
+          t.state.failListReviews = true;
+          expect(await pushAt(SHA3)).toMatchObject({ status: "failed" });
+          expect(t.checks[1]!.conclusion).toBe("failure");
+        });
+
+        it("marks every posted review and leaves no pending ledger behind", async () => {
+          await push();
+          await t.finish("thr_1", medium());
+          expect(t.reviews[0]!.body).toContain("<!-- bb-review:1 -->");
+          expect(t.store.ledger({ repo: "o/r", pr: 7 })!.pending).toBeUndefined();
+        });
+      });
+
+      it("states the plugin's verdict rule over the rubric's in both modes", async () => {
+        t.state.files.set(".github/review-rubric.md", "The bot requests changes if any finding is high severity or any criterion scores below 2.");
+        await push();
+        await t.finish("thr_1", medium());
+        await pushAt(SHA2);
+        for (const prompt of [t.spawned[0]!.prompt, t.spawned[1]!.prompt]) {
+          expect(prompt).toContain("## How the verdict is decided (this plugin's rule; it overrides the rubric)");
+          expect(prompt).toContain("`low` findings stay as comments and never block");
+          expect(prompt).toContain("this section wins");
+          const rule = prompt.indexOf("## How the verdict is decided");
+          expect(rule).toBeGreaterThan(-1);
+          expect(rule).toBeLessThan(prompt.indexOf("## Rubric"));
+        }
+      });
+
+      it("treats an un-prefixed reply as discussion, and says how to dispute while items block", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        expect(t.reviews[0]!.body).toContain("reply on its thread with a line starting `dispute: <reason>`");
+        expect(t.reviews[0]!.body).toContain("Replies without the `dispute:` prefix are read as discussion only");
+        t.state.threads = [botThread("R1", [{ author: "author", body: "I disagree, this loop is fine because the caller pads the array." }])];
+        await pushAt(SHA2);
+        expect(t.store.get(2)!.disputed).toEqual([]);
+        const prompt = t.spawned[1]!.prompt;
+        expect(prompt).not.toContain("Disputes to rule on");
+        expect(prompt).toContain("R1 reply by author:\nI disagree, this loop is fine");
+        // Discussion cannot drop the item.
+        await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "x" }] }));
+        expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("open");
+        // No blocking items, no dispute instructions.
+        await pushAt(SHA3);
+        await t.finish("thr_3", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        expect(t.reviews[2]!.body).not.toContain("dispute: <reason>");
       });
     });
 
