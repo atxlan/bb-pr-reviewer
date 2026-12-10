@@ -21,8 +21,8 @@ The bot reviews a pull request once, then only verifies that review:
 - **Existing PRs:** the first ledger-backed review must carry each of the bot's open pre-ledger findings into the ledger (`carriedFrom`) or say why it no longer applies.
 - **Verdict:** request changes only while a high or medium item is open. Lows are comments and never block. The rubric scores are shown for information. The prompt states this rule itself and says it overrides the rubric, so an older rubric cannot change it.
 - **Disputes:** the author, a CODEOWNERS user, a `reviewCommandUsers` user, or a bot listed in `disputeBots` (e.g. the agent that opens the pull requests; it can dispute but not run `/review`) replies on a finding's thread with a line starting `dispute:` and the reason. Other replies are discussion only; the review body explains the syntax while items block. The next review rules on it once: upheld (stays open), dropped (closed and never raised again), or a tie (high and medium stay, low goes).
-- **Resolving threads:** when a review marks an item fixed or drops it on a dispute, the bot resolves that finding's thread itself, however the fix was made (by an agent or a person). If a later review reopens a fixed item (a regression), the bot reopens its thread. Upheld and still-open items keep their threads open. Authors and agents don't resolve the bot's threads.
-- **Round limit:** after `maxReviewRounds` change requests in a row (default 3: the full review plus two verify rounds), the bot labels the PR `needs-human`, requests `humanReviewers`, and stops reviewing pushes. An authorized `/review` or a human approval resets it and removes the label: the `/review` is a fresh full review of the whole change, and the agent and bot get another `maxReviewRounds` rounds (humans are requested again if that streak also reaches the limit).
+- **Resolving threads:** when a review marks an item fixed or drops it on a dispute, the bot resolves that finding's thread.
+- **Round limit:** after `maxReviewRounds` change requests in a row (default 3: the full review plus two verify rounds), the bot labels the PR `needs-human`, requests `humanReviewers`, and stops reviewing pushes. An authorized `/review` or a human approval resets it and removes the label.
 
 The ledger lives in the plugin's SQLite database, so it survives restarts. See "Converging review" in the spec.
 
@@ -35,7 +35,7 @@ When a person with write access approves the current head, the bot stops any rev
 - bb 0.51 or later, with the target repository's project checkout on the bb server.
 - `git` on the bb server. `git-lfs` is not needed: reviewer worktrees keep LFS pointers.
 - A GitHub App installed on the target repository:
-  - Permissions: Pull requests (read and write), Checks (read and write), Contents (read), Metadata (read). Pull requests (write) also covers adding, removing and creating the `needs-human` label and resolving review threads; Issues (write) is not needed.
+  - Permissions: Pull requests (read and write), Checks (read and write), Contents (read), Metadata (read). Pull requests (write) also covers adding, removing and creating the `needs-human` label; Issues (write) is not needed.
   - Events: Pull request, Issue comment, Pull request review.
   - Webhook URL: `https://<public host>/api/v1/plugins/pr-reviewer/http/webhook`, with a webhook secret.
 - In the target repository's default branch: a rubric at `.github/review-rubric.md` (see the Rubric section of the spec). Without it every review fails. It should say that the bot requests changes only while a high or medium finding is open and that lows never block, matching the verdict rule.

@@ -323,20 +323,13 @@ export class ReviewStore {
     );
   }
 
-  /**
-   * Whether human reviewers were already requested in the current streak of
-   * change requests. What resets the round count (an approval, an accepted
-   * `/review`) starts a new streak, so humans are asked again at its limit.
-   */
+  /** Whether human reviewers were already requested on a pull request. */
   escalated(filter: { repo: string; pr: number }): boolean {
-    const rows = this.db
-      .prepare(`SELECT status, trigger, detail, escalated FROM reviews WHERE repo = ? AND pr = ? ORDER BY id DESC`)
-      .all(filter.repo, filter.pr) as Array<{ status: ReviewStatus; trigger: ReviewTrigger; detail: string | null; escalated: number }>;
-    for (const row of rows) {
-      if (row.escalated === 1) return true;
-      if (row.trigger === "command" || (row.status === "posted" && row.detail === "approve")) return false;
-    }
-    return false;
+    return (
+      this.db
+        .prepare(`SELECT 1 FROM reviews WHERE escalated = 1 AND repo = ? AND pr = ? LIMIT 1`)
+        .get(filter.repo, filter.pr) !== undefined
+    );
   }
 
   update(id: number, patch: ReviewPatch): ReviewRecord {

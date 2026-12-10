@@ -106,12 +106,6 @@ The ledger lives in the plugin's SQLite database (`ledgers` table, keyed by repo
 
 Losing the database means the next push gets a full review and starts a new ledger; it never means a pass.
 
-### Resolving threads
-
-The bot resolves its own finding threads at the moment an item is settled: when a review marks it `fixed`, or drops it on a dispute (`disputed-dropped`). That is when the item is really done, and it works however the pull request was fixed, by an agent or a person, so authors and agents never resolve the bot's threads themselves. When a later review reopens a `fixed` item (a regression), the bot reopens its thread, since the regression is not posted as a new comment. `open` and `disputed-upheld` items keep their threads open.
-
-This runs after the review is posted. The thread is matched by the item id its root comment starts with, and only threads this bot started count. A thread already in the wanted state is left alone, and so is the thread of an item the review did not change, so a person who resolved or reopened one by hand keeps that choice. A failure to resolve is logged and does not fail the review. Resolving uses the GraphQL `resolveReviewThread` and `unresolveReviewThread` mutations, covered by Pull requests (write).
-
 ### Skeptic pass
 
 Before a full review's findings are posted, the reviewer tries to dismiss each one. It is a second structured step in the same reviewer thread: `submit_pr_review` stores the draft and answers with the skeptic instructions and the numbered draft list; the thread then calls `submit_skeptic_pass` with the findings it dismisses. A dismissal must name one of four reasons, enforced by the tool schema: `do-not-flag` (the rulebook's "Do not flag" list), `unchanged-code` (code the PR does not change, unless the change breaks it), `misread`, or `duplicate` (of another draft finding or an open ledger item). "Not worth it" is not one of them, so it never drops a finding. A dismissed duplicate that repeats a `fixed` item still reopens that item, so the skeptic cannot hide a regression. Dismissed findings are listed, collapsed, in the review body. A full review with no findings skips the step.
@@ -182,11 +176,11 @@ One mechanism, the round count, drives every escalation: the number of posted re
 When a review that requests changes brings the count to `maxReviewRounds` (default 3: the full review plus two verify-only rounds with blocking items still open), the plugin:
 
 - adds the `needs-human` label to the PR (GitHub creates the label if the repository lacks it);
-- requests a review from each user in `humanReviewers`, once per streak (a streak starts after an approval or an accepted `/review`, so a reset re-arms the request) (the PR author is skipped, since GitHub does not allow self-review requests; an empty setting skips this step);
+- requests a review from each user in `humanReviewers`, once per pull request (the PR author is skipped, since GitHub does not allow self-review requests; an empty setting skips this step);
 - with `stopAtRoundLimit` on (now the default), stops reviewing pushes, because agents that answer every review with another push can loop indefinitely;
 - says all of this in that review's body.
 
-While stopped, no check run is created for later commits, so the required check stays pending. An authorized `/review` or a human approval resets the count, removes the `needs-human` label, and lets push reviews resume. So after a batch of large changes, a person can comment `/review` to start fresh: a full review of the whole change, then another `maxReviewRounds` rounds for the agent and the bot to go back and forth. The bot's own approval also removes the label. Reopening a PR or marking it ready again runs a full review even while stopped, but it does not reset the count. With `stopAtRoundLimit` off the bot keeps verifying pushes past the limit, and only a newly requested human reviewer is announced again.
+While stopped, no check run is created for later commits, so the required check stays pending. An authorized `/review` or a human approval resets the count, removes the `needs-human` label, and lets push reviews resume. The bot's own approval also removes the label. Reopening a PR or marking it ready again runs a full review even while stopped, but it does not reset the count. With `stopAtRoundLimit` off the bot keeps verifying pushes past the limit, and only a newly requested human reviewer is announced again.
 
 ## Gate
 
@@ -203,7 +197,7 @@ Changes at cutover: add `bb-review` as a required status check, and remove the C
 
 ## GitHub App
 
-Permissions: Pull requests (read and write; write also covers resolving review threads), Checks (read and write), Contents (read), Metadata (read).
+Permissions: Pull requests (read and write), Checks (read and write), Contents (read), Metadata (read).
 Events: Pull request, Issue comment (for `/review`), Pull request review (for `mirrorHumanApproval`).
 
 The `needs-human` label needs no extra permission. Adding and removing a label on a PR (`POST`/`DELETE /repos/{owner}/{repo}/issues/{number}/labels`) and creating a missing label (`POST /repos/{owner}/{repo}/labels`) accept either Issues (write) or Pull requests (write), per GitHub's "Permissions required for GitHub Apps" data; Pull requests (write) is already granted. Disputes are read from the review threads the plugin already fetches over GraphQL, so they need no new permission or webhook event either.

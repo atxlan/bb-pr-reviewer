@@ -29,10 +29,9 @@ import {
   earlierFindingThreads,
   intersectLines,
   parseDispute,
-  threadResolutions,
+  parseItemId,
   unaccountedThreads,
   type Ledger,
-  type LedgerItem,
 } from "./ledger.js";
 import {
   buildPrompt,
@@ -122,7 +121,7 @@ export type GitHubClient = Pick<
   | "listPullCommits"
   | "listPullFiles"
   | "listReviewThreads"
-  | "setThreadResolved"
+  | "resolveThread"
   | "appSlug"
   | "getFileText"
   | "createCheckRun"
@@ -841,47 +840,33 @@ export class ReviewService {
       });
       // An approval resets the round count, so the pull request no longer needs a human.
       if (verdict.verdict === "approve") await this.clearNeedsHuman(github, review.repo, review.pr);
-      await this.syncThreads(github, review, botLogin, previous, applied.changed);
+      await this.resolveSettled(github, review, botLogin, applied.changed);
       deps.log.info(`review ${review.id}: posted ${mode} review: ${verdict.verdict}`);
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);
     }
   }
 
-  /**
-   * Resolve the threads of items this review settled (fixed, or dropped on a
-   * dispute) and reopen those of fixed items it reopened. Best effort: the
-   * review is already posted, so a failure is only logged.
-   */
-  private async syncThreads(
+  /** Resolve this bot's threads for items the review settled (fixed or dropped). Best effort. */
+  private async resolveSettled(
     github: GitHubClient,
     review: ReviewRecord,
     botLogin: string,
-    previous: Ledger | null,
-    changed: readonly LedgerItem[],
+    changed: ReadonlyArray<{ id: string; status: string }>,
   ): Promise<void> {
-    if (changed.length === 0) return;
-    const { deps } = this;
+    const settled = new Set(
+      changed.filter((item) => item.status === "fixed" || item.status === "disputed-dropped").map((item) => item.id),
+    );
+    if (settled.size === 0) return;
     try {
-      const threads = (await github.listReviewThreads(review.repo, review.pr)).map((thread) => ({
-        id: thread.id,
-        resolved: thread.isResolved,
-        rootByBot:
-          thread.comments[0]?.authorIsBot === true && thread.comments[0].author.toLowerCase() === botLogin,
-        comments: thread.comments,
-      }));
-      const { resolve, reopen } = threadResolutions({ previous, changed, threads });
-      for (const [ids, resolved] of [[resolve, true], [reopen, false]] as const) {
-        for (const id of ids) {
-          try {
-            await github.setThreadResolved(review.repo, id, resolved);
-          } catch (error) {
-            deps.log.warn(`review ${review.id}: could not ${resolved ? "resolve" : "reopen"} thread ${id}: ${errorMessage(error)}`);
-          }
-        }
+      for (const thread of await github.listReviewThreads(review.repo, review.pr)) {
+        const root = thread.comments[0];
+        if (thread.isResolved || root?.author.toLowerCase() !== botLogin) continue;
+        const itemId = parseItemId(root.body);
+        if (itemId !== null && settled.has(itemId)) await github.resolveThread(review.repo, thread.id);
       }
     } catch (error) {
-      deps.log.warn(`review ${review.id}: could not read review threads to resolve: ${errorMessage(error)}`);
+      this.deps.log.warn(`review ${review.id}: could not resolve threads: ${errorMessage(error)}`);
     }
   }
 

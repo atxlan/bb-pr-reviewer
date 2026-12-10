@@ -93,7 +93,6 @@ export interface ReviewThreadComment {
 
 /** A pull request review thread: its root comment first, then the replies, oldest first. */
 export interface ReviewThread {
-  /** GraphQL node id (`PRRT_...`), for resolving the thread. */
   id: string;
   path: string;
   line: number | null;
@@ -187,14 +186,6 @@ const THREADS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $af
       }
     }
   }
-}`;
-
-const RESOLVE_THREAD_MUTATION = `mutation($id: ID!) {
-  resolveReviewThread(input: { threadId: $id }) { thread { isResolved } }
-}`;
-
-const UNRESOLVE_THREAD_MUTATION = `mutation($id: ID!) {
-  unresolveReviewThread(input: { threadId: $id }) { thread { isResolved } }
 }`;
 
 const THREAD_COMMENTS_QUERY = `query($id: ID!, $after: String) {
@@ -570,6 +561,10 @@ export class GitHubApp {
     }
   }
 
+  async resolveThread(fullName: string, threadId: string): Promise<void> {
+    await this.graphql(fullName, `mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id } } }`, { id: threadId });
+  }
+
   /** Ask a user to review a pull request. Fails for the author and for non-collaborators. */
   async requestReviewer(fullName: string, number: number, login: string): Promise<void> {
     await this.request(
@@ -578,10 +573,5 @@ export class GitHubApp {
       `${this.repoPath(fullName)}/pulls/${number}/requested_reviewers`,
       { reviewers: [login] },
     );
-  }
-
-  /** Mark a review thread resolved (or open again). Needs Pull requests (write). */
-  async setThreadResolved(fullName: string, threadId: string, resolved: boolean): Promise<void> {
-    await this.graphql(fullName, resolved ? RESOLVE_THREAD_MUTATION : UNRESOLVE_THREAD_MUTATION, { id: threadId });
   }
 }
