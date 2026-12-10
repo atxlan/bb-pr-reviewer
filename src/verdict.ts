@@ -281,7 +281,7 @@ export function renderReviewBody(input: ReviewBodyInput): string {
   lines.push(
     input.mode === "full"
       ? "_Full review._"
-      : `_Verify-only review of the changes since \`${(input.sinceSha ?? "").slice(0, 12)}\`: the findings were frozen at the full review; this round checks them and adds only high or medium problems the push itself introduced._`,
+      : `_Verify-only review of the changes since \`${(input.sinceSha ?? "").slice(0, 12)}\`: this round checks the open findings and reviews the lines the push added, raising only high or medium problems in them; code the full review already saw is not reopened._`,
     "",
   );
   lines.push(sanitizeBlock(input.summary), "");
