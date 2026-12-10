@@ -78,9 +78,11 @@ function setup() {
     /** The PR's own patch for a.cs: line 2 is added, lines 1 and 3 are context. */
     prPatch: "@@ -1,2 +1,3 @@\n a\n+b\n c",
     diffFails: false,
+    failResolve: false,
     permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
   const requestedReviewers: string[] = [];
+  const threadChanges: string[] = [];
   const issueComments: string[] = [];
   const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
   const reviews: Array<{ event: string; body: string; comments: unknown[]; commitId: string }> = [];
@@ -97,6 +99,12 @@ function setup() {
       ];
     },
     listReviewThreads: async () => state.threads,
+    setThreadResolved: async (_repo, id, resolved) => {
+      if (state.failResolve) throw new GitHubApiError(403, "POST", "/graphql", "Resource not accessible");
+      threadChanges.push(`${resolved ? "resolve" : "reopen"} ${id}`);
+      const thread = state.threads.find((candidate) => candidate.id === id);
+      if (thread !== undefined) thread.isResolved = resolved;
+    },
     appSlug: async () => "bb-review",
     getFileText: async (_repo, path) => state.files.get(path) ?? null,
     createCheckRun: async (_repo, args) => {
@@ -221,6 +229,7 @@ function setup() {
     state,
     settings,
     requestedReviewers,
+    threadChanges,
     issueComments,
     checks,
     reviews,
@@ -271,6 +280,7 @@ describe("ReviewService", () => {
   it("puts existing review threads in the prompt, marking the bot's own", async () => {
     t.state.threads = [
       {
+        id: "PRRT_1",
         path: "a.cs",
         line: 2,
         isResolved: true,
@@ -281,6 +291,7 @@ describe("ReviewService", () => {
         ],
       },
       {
+        id: "PRRT_2",
         path: "b.cs",
         line: null,
         isResolved: false,
@@ -634,6 +645,7 @@ describe("ReviewService", () => {
       return push();
     };
     const botThread = (id: string, replies: Array<{ author: string; body: string; authorIsBot?: boolean }>): ReviewThread => ({
+      id: `PRRT_${id}`,
       path: "a.cs",
       line: 2,
       isResolved: false,
@@ -982,6 +994,30 @@ describe("ReviewService", () => {
         expect(await pushAt("5".repeat(40))).toMatchObject({ status: "started" });
       });
 
+      it("asks the human reviewers again when a /review-started streak reaches the limit", async () => {
+        t.settings.humanReviewers = ["alice"];
+        const SHA5 = "5".repeat(40);
+        const SHA6 = "6".repeat(40);
+        await push();
+        await t.finish("thr_1", medium());
+        await pushAt(SHA2);
+        await t.finish("thr_2", stillOpen);
+        await pushAt(SHA3);
+        await t.finish("thr_3", stillOpen);
+        expect(t.requestedReviewers).toEqual(["alice"]);
+
+        t.state.pr.head.sha = SHA4;
+        await command();
+        await t.finish("thr_4", medium({ sameAs: "R1" }));
+        await pushAt(SHA5);
+        await t.finish("thr_5", stillOpen);
+        expect(t.requestedReviewers).toEqual(["alice"]);
+        await pushAt(SHA6);
+        await t.finish("thr_6", stillOpen);
+        expect(t.requestedReviewers).toEqual(["alice", "alice"]);
+        expect(t.state.labels.has("needs-human")).toBe(true);
+      });
+
       it("resets on a human approval", async () => {
         await push();
         await t.finish("thr_1", medium());
@@ -992,6 +1028,89 @@ describe("ReviewService", () => {
         expect(await t.service.mirrorApproval({ repo: "o/r", number: 7, sha: SHA3, approver: "owner" })).toMatchObject({ status: "approved" });
         expect(t.state.labels.has("needs-human")).toBe(false);
         expect(await pushAt(SHA4)).toMatchObject({ status: "started" });
+      });
+    });
+
+    describe("resolving finding threads", () => {
+      const two = () =>
+        submissionSchema.parse({
+          ...approve,
+          findings: [
+            medium().findings[0],
+            { severity: "medium", rule: "Tests / coverage", title: "No test", body: "Add one.", path: "a.cs", line: 2 },
+          ],
+        });
+
+      it("resolves the thread of an item a round marks fixed, and only that one", async () => {
+        await push();
+        await t.finish("thr_1", two());
+        t.state.threads = [botThread("R1", []), botThread("R2", [])];
+        await pushAt(SHA2);
+        await t.finish(
+          "thr_2",
+          verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }, { id: "R2", status: "open", note: "" }] }),
+        );
+        expect(t.threadChanges).toEqual(["resolve PRRT_R1"]);
+      });
+
+      it("resolves a thread when its dispute is dropped, not when it is upheld", async () => {
+        await push();
+        await t.finish("thr_1", two());
+        t.state.threads = [
+          botThread("R1", [{ author: "author", body: "dispute: misread" }]),
+          botThread("R2", [{ author: "author", body: "dispute: not worth it" }]),
+        ];
+        await pushAt(SHA2);
+        await t.finish(
+          "thr_2",
+          verifyResult({
+            disputes: [
+              { id: "R1", ruling: "dropped", reason: "Misread." },
+              { id: "R2", ruling: "upheld", reason: "Weak." },
+            ],
+          }),
+        );
+        expect(t.threadChanges).toEqual(["resolve PRRT_R1"]);
+      });
+
+      it("reopens the thread of a fixed item that comes back, and leaves threads a person already resolved", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        t.state.threads = [botThread("R1", [])];
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        await pushAt(SHA3);
+        await t.finish("thr_3", verifyResult({ findings: medium({ title: "Back again", sameAs: "R1" }).findings }));
+        expect(t.threadChanges).toEqual(["resolve PRRT_R1", "reopen PRRT_R1"]);
+
+        // Fixed again, but someone already resolved it by hand: nothing to do.
+        t.state.threads[0]!.isResolved = true;
+        await pushAt(SHA4);
+        await t.finish("thr_4", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        expect(t.threadChanges).toHaveLength(2);
+      });
+
+      it("ignores threads it did not start", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        const impostor = botThread("R1", []);
+        impostor.comments[0] = { ...impostor.comments[0]!, author: "someone", authorIsBot: false };
+        t.state.threads = [impostor];
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        expect(t.threadChanges).toEqual([]);
+      });
+
+      it("still posts the review when GitHub refuses to resolve a thread", async () => {
+        await push();
+        await t.finish("thr_1", medium());
+        t.state.threads = [botThread("R1", [])];
+        t.state.failResolve = true;
+        await pushAt(SHA2);
+        await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+        expect(t.reviews[1]!.event).toBe("APPROVE");
+        expect(t.checks[1]!.conclusion).toBe("success");
+        expect(t.store.get(2)!.status).toBe("posted");
       });
     });
 
@@ -1044,6 +1163,7 @@ describe("ReviewService", () => {
 
       describe("findings from before the ledger", () => {
         const legacy = (resolved = false): ReviewThread => ({
+          id: "PRRT_legacy",
           path: "a.cs",
           line: 2,
           isResolved: resolved,

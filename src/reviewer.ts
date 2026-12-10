@@ -29,8 +29,10 @@ import {
   earlierFindingThreads,
   intersectLines,
   parseDispute,
+  threadResolutions,
   unaccountedThreads,
   type Ledger,
+  type LedgerItem,
 } from "./ledger.js";
 import {
   buildPrompt,
@@ -120,6 +122,7 @@ export type GitHubClient = Pick<
   | "listPullCommits"
   | "listPullFiles"
   | "listReviewThreads"
+  | "setThreadResolved"
   | "appSlug"
   | "getFileText"
   | "createCheckRun"
@@ -838,9 +841,47 @@ export class ReviewService {
       });
       // An approval resets the round count, so the pull request no longer needs a human.
       if (verdict.verdict === "approve") await this.clearNeedsHuman(github, review.repo, review.pr);
+      await this.syncThreads(github, review, botLogin, previous, applied.changed);
       deps.log.info(`review ${review.id}: posted ${mode} review: ${verdict.verdict}`);
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Resolve the threads of items this review settled (fixed, or dropped on a
+   * dispute) and reopen those of fixed items it reopened. Best effort: the
+   * review is already posted, so a failure is only logged.
+   */
+  private async syncThreads(
+    github: GitHubClient,
+    review: ReviewRecord,
+    botLogin: string,
+    previous: Ledger | null,
+    changed: readonly LedgerItem[],
+  ): Promise<void> {
+    if (changed.length === 0) return;
+    const { deps } = this;
+    try {
+      const threads = (await github.listReviewThreads(review.repo, review.pr)).map((thread) => ({
+        id: thread.id,
+        resolved: thread.isResolved,
+        rootByBot:
+          thread.comments[0]?.authorIsBot === true && thread.comments[0].author.toLowerCase() === botLogin,
+        comments: thread.comments,
+      }));
+      const { resolve, reopen } = threadResolutions({ previous, changed, threads });
+      for (const [ids, resolved] of [[resolve, true], [reopen, false]] as const) {
+        for (const id of ids) {
+          try {
+            await github.setThreadResolved(review.repo, id, resolved);
+          } catch (error) {
+            deps.log.warn(`review ${review.id}: could not ${resolved ? "resolve" : "reopen"} thread ${id}: ${errorMessage(error)}`);
+          }
+        }
+      }
+    } catch (error) {
+      deps.log.warn(`review ${review.id}: could not read review threads to resolve: ${errorMessage(error)}`);
     }
   }
 

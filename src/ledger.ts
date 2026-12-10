@@ -178,6 +178,39 @@ export function unaccountedThreads(earlier: readonly string[], submission: Submi
 
 export type Ruling = "upheld" | "dropped" | "tie";
 
+/**
+ * Which of this bot's finding threads to resolve or reopen after a review.
+ * An item is settled when it is marked `fixed` or dropped on a dispute, however
+ * the fix came about, so its thread is resolved then. A `fixed` item that a
+ * later review reopens (a regression) has its thread opened again. Threads
+ * already in the wanted state, and threads of items this review did not
+ * change, are left alone, so a person who reopened or resolved one by hand
+ * keeps their choice.
+ */
+export function threadResolutions(args: {
+  previous: Ledger | null;
+  changed: readonly LedgerItem[];
+  threads: ReadonlyArray<{ id: string; rootByBot: boolean; resolved: boolean; comments: ReadonlyArray<{ body: string }> }>;
+}): { resolve: string[]; reopen: string[] } {
+  const before = new Map((args.previous?.items ?? []).map((item) => [item.id, item.status]));
+  const want = new Map<string, boolean>();
+  for (const item of args.changed) {
+    if (item.status === "fixed" || item.status === "disputed-dropped") want.set(item.id, true);
+    else if (item.status === "open" && before.get(item.id) === "fixed") want.set(item.id, false);
+  }
+  const resolve: string[] = [];
+  const reopen: string[] = [];
+  for (const thread of args.threads) {
+    const root = thread.comments[0];
+    if (!thread.rootByBot || root === undefined) continue;
+    const itemId = parseItemId(root.body);
+    const resolved = itemId === null ? undefined : want.get(itemId);
+    if (resolved === true && !thread.resolved) resolve.push(thread.id);
+    if (resolved === false && thread.resolved) reopen.push(thread.id);
+  }
+  return { resolve, reopen };
+}
+
 /** A tie keeps a high or medium item and drops a low one. */
 export function settleRuling(ruling: Ruling, severity: Severity): "disputed-upheld" | "disputed-dropped" {
   if (ruling === "upheld") return "disputed-upheld";
