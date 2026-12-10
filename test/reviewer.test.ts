@@ -847,6 +847,7 @@ describe("ReviewService", () => {
         await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "Unchanged." }] }));
         expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-dropped");
         expect(t.reviews[1]!.event).toBe("APPROVE");
+        expect(t.resolvedThreads).toEqual(["PRRT_R1"]);
       });
 
       it("counts a dispute from a listed bot, but not from other bots or from itself", async () => {
@@ -871,15 +872,6 @@ describe("ReviewService", () => {
         expect(t.store.get(2)!.disputed).toEqual([]);
       });
 
-      it("resolves the threads of items marked fixed or dropped, not upheld or still open", async () => {
-        await push();
-        await t.finish("thr_1", submissionSchema.parse({ ...approve, findings: [1, 2, 3].map((n) => ({ ...medium().findings[0], title: `T${n}` })) }));
-        t.state.threads = [botThread("R1", []), botThread("R2", [{ author: "author", body: "dispute: misread" }]), botThread("R3", [])];
-        await pushAt(SHA2);
-        await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }], disputes: [{ id: "R2", ruling: "dropped", reason: "Misread." }] }));
-        expect(t.resolvedThreads).toEqual(["PRRT_R1", "PRRT_R2"]);
-      });
-
       it("keeps an upheld item open and never rules on it again", async () => {
         await start();
         disputeOn([{ author: "author", body: "dispute: not worth it" }]);
@@ -887,6 +879,7 @@ describe("ReviewService", () => {
         await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "upheld", reason: "Weak reason." }] }));
         expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-upheld");
         expect(t.reviews[1]!.event).toBe("REQUEST_CHANGES");
+        expect(t.resolvedThreads).toEqual([]);
 
         disputeOn([{ author: "author", body: "dispute: not worth it" }, { author: "author", body: "dispute: misread, really" }]);
         await pushAt(SHA3);
