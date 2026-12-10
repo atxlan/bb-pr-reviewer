@@ -734,7 +734,8 @@ describe("prompt", () => {
     expect(prompt).toContain("one entry per open ledger item (R1)");
     expect(prompt).toContain("R1 disputed by alice:");
     expect(prompt.match(/<\/disputes-abc123>/g)).toHaveLength(1);
-    expect(prompt).toContain("it must be `high` or `medium` and point at a line this push added");
+    expect(prompt).toContain("a `high` or `medium` problem that points at a line this push added");
+    expect(prompt).toContain("whether the push broke existing code or added something new");
     expect(prompt).not.toContain("## Existing review threads");
     expect(prompt).not.toContain("submit_skeptic_pass");
   });
