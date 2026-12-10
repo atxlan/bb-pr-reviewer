@@ -93,6 +93,7 @@ export interface ReviewThreadComment {
 
 /** A pull request review thread: its root comment first, then the replies, oldest first. */
 export interface ReviewThread {
+  id: string;
   path: string;
   line: number | null;
   isResolved: boolean;
@@ -417,6 +418,7 @@ export class GitHubApp {
         }
         if (comments.length === 0) continue;
         threads.push({
+          id: node.id,
           path: node.path,
           line: node.line ?? node.originalLine ?? null,
           isResolved: node.isResolved,
@@ -557,6 +559,10 @@ export class GitHubApp {
       if (error instanceof GitHubApiError && error.status === 404) return;
       throw error;
     }
+  }
+
+  async resolveThread(fullName: string, threadId: string): Promise<void> {
+    await this.graphql(fullName, `mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id } } }`, { id: threadId });
   }
 
   /** Ask a user to review a pull request. Fails for the author and for non-collaborators. */

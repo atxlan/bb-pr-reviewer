@@ -637,9 +637,9 @@ describe("review threads over GraphQL", () => {
     const app = new GitHubApp({ appId: "1", privateKey: parsePrivateKey(pem), fetch: fakeFetch });
     const threads = await app.listReviewThreads("o/r", 7);
     expect(threads).toEqual([
-      { path: "a.cs", line: 4, isResolved: true, isOutdated: true, comments: [{ author: "bb-review[bot]", authorIsBot: true, body: "finding", createdAt: "2026-01-01T00:00:00Z" }] },
+      { id: "THR1", path: "a.cs", line: 4, isResolved: true, isOutdated: true, comments: [{ author: "bb-review[bot]", authorIsBot: true, body: "finding", createdAt: "2026-01-01T00:00:00Z" }] },
       {
-        path: "a.cs", line: 4, isResolved: false, isOutdated: true,
+        id: "THR2", path: "a.cs", line: 4, isResolved: false, isOutdated: true,
         comments: [
           { author: "alice", authorIsBot: false, body: "root", createdAt: "2026-01-01T00:00:00Z" },
           { author: "carol", authorIsBot: false, body: "late reply", createdAt: "2026-01-01T00:00:00Z" },

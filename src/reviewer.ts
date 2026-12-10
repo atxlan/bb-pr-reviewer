@@ -29,6 +29,7 @@ import {
   earlierFindingThreads,
   intersectLines,
   parseDispute,
+  parseItemId,
   unaccountedThreads,
   type Ledger,
 } from "./ledger.js";
@@ -120,6 +121,7 @@ export type GitHubClient = Pick<
   | "listPullCommits"
   | "listPullFiles"
   | "listReviewThreads"
+  | "resolveThread"
   | "appSlug"
   | "getFileText"
   | "createCheckRun"
@@ -838,6 +840,15 @@ export class ReviewService {
       });
       // An approval resets the round count, so the pull request no longer needs a human.
       if (verdict.verdict === "approve") await this.clearNeedsHuman(github, review.repo, review.pr);
+      // Resolve this bot's threads for items this review fixed or dropped. Best effort.
+      const settled = new Set(applied.changed.flatMap((item) => (item.status === "fixed" || item.status === "disputed-dropped" ? [item.id] : [])));
+      if (settled.size > 0) {
+        for (const thread of await github.listReviewThreads(review.repo, review.pr).catch(() => [])) {
+          const root = thread.comments[0];
+          if (thread.isResolved || root?.author.toLowerCase() !== botLogin || !settled.has(parseItemId(root.body) ?? "")) continue;
+          await github.resolveThread(review.repo, thread.id).catch((error: unknown) => deps.log.warn(`review ${review.id}: could not resolve ${thread.id}: ${errorMessage(error)}`));
+        }
+      }
       deps.log.info(`review ${review.id}: posted ${mode} review: ${verdict.verdict}`);
     } catch (error) {
       await this.fail(review.id, `Posting the review failed: ${errorMessage(error)}`);

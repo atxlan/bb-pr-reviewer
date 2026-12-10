@@ -21,6 +21,7 @@ The bot reviews a pull request once, then only verifies that review:
 - **Existing PRs:** the first ledger-backed review must carry each of the bot's open pre-ledger findings into the ledger (`carriedFrom`) or say why it no longer applies.
 - **Verdict:** request changes only while a high or medium item is open. Lows are comments and never block. The rubric scores are shown for information. The prompt states this rule itself and says it overrides the rubric, so an older rubric cannot change it.
 - **Disputes:** the author, a CODEOWNERS user, a `reviewCommandUsers` user, or a bot listed in `disputeBots` (e.g. the agent that opens the pull requests; it can dispute but not run `/review`) replies on a finding's thread with a line starting `dispute:` and the reason. Other replies are discussion only; the review body explains the syntax while items block. The next review rules on it once: upheld (stays open), dropped (closed and never raised again), or a tie (high and medium stay, low goes).
+- **Resolving threads:** when a review marks an item fixed or drops it on a dispute, the bot resolves that finding's thread.
 - **Round limit:** after `maxReviewRounds` change requests in a row (default 3: the full review plus two verify rounds), the bot labels the PR `needs-human`, requests `humanReviewers`, and stops reviewing pushes. An authorized `/review` or a human approval resets it and removes the label.
 
 The ledger lives in the plugin's SQLite database, so it survives restarts. See "Converging review" in the spec.

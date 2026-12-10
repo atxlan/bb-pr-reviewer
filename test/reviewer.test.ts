@@ -81,6 +81,7 @@ function setup() {
     permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
   const requestedReviewers: string[] = [];
+  const resolvedThreads: string[] = [];
   const issueComments: string[] = [];
   const checks: Array<{ id: number; sha: string; conclusion?: string; title: string }> = [];
   const reviews: Array<{ event: string; body: string; comments: unknown[]; commitId: string }> = [];
@@ -97,6 +98,7 @@ function setup() {
       ];
     },
     listReviewThreads: async () => state.threads,
+    resolveThread: async (_repo, id) => void resolvedThreads.push(id),
     appSlug: async () => "bb-review",
     getFileText: async (_repo, path) => state.files.get(path) ?? null,
     createCheckRun: async (_repo, args) => {
@@ -221,6 +223,7 @@ function setup() {
     state,
     settings,
     requestedReviewers,
+    resolvedThreads,
     issueComments,
     checks,
     reviews,
@@ -271,6 +274,7 @@ describe("ReviewService", () => {
   it("puts existing review threads in the prompt, marking the bot's own", async () => {
     t.state.threads = [
       {
+        id: "PRRT_1",
         path: "a.cs",
         line: 2,
         isResolved: true,
@@ -281,6 +285,7 @@ describe("ReviewService", () => {
         ],
       },
       {
+        id: "PRRT_2",
         path: "b.cs",
         line: null,
         isResolved: false,
@@ -634,6 +639,7 @@ describe("ReviewService", () => {
       return push();
     };
     const botThread = (id: string, replies: Array<{ author: string; body: string; authorIsBot?: boolean }>): ReviewThread => ({
+      id: `PRRT_${id}`,
       path: "a.cs",
       line: 2,
       isResolved: false,
@@ -841,6 +847,7 @@ describe("ReviewService", () => {
         await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "dropped", reason: "Unchanged." }] }));
         expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-dropped");
         expect(t.reviews[1]!.event).toBe("APPROVE");
+        expect(t.resolvedThreads).toEqual(["PRRT_R1"]);
       });
 
       it("counts a dispute from a listed bot, but not from other bots or from itself", async () => {
@@ -872,6 +879,7 @@ describe("ReviewService", () => {
         await t.finish("thr_2", verifyResult({ disputes: [{ id: "R1", ruling: "upheld", reason: "Weak reason." }] }));
         expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items[0]!.status).toBe("disputed-upheld");
         expect(t.reviews[1]!.event).toBe("REQUEST_CHANGES");
+        expect(t.resolvedThreads).toEqual([]);
 
         disputeOn([{ author: "author", body: "dispute: not worth it" }, { author: "author", body: "dispute: misread, really" }]);
         await pushAt(SHA3);
@@ -1044,6 +1052,7 @@ describe("ReviewService", () => {
 
       describe("findings from before the ledger", () => {
         const legacy = (resolved = false): ReviewThread => ({
+          id: "PRRT_legacy",
           path: "a.cs",
           line: 2,
           isResolved: resolved,
