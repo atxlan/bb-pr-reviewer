@@ -227,6 +227,13 @@ describe("ledger", () => {
     );
     expect(disputes).toEqual([{ itemId: "R1", author: "alice", reason: "misread" }]);
     expect(collectDisputes([], null, () => true)).toEqual([]);
+    const botThread = thread("**R1** **[medium]** x", true);
+    const byBot = collectDisputes(
+      [{ ...botThread, comments: [...botThread.comments, { author: "agent[bot]", authorIsBot: true, body: "dispute: intended" }] }],
+      l,
+      () => true,
+    );
+    expect(byBot).toEqual([{ itemId: "R1", author: "agent[bot]", byBot: true, reason: "intended" }]);
   });
 
   it("breaks a tie by severity", () => {
