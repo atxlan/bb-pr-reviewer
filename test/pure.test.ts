@@ -595,6 +595,32 @@ describe("github app auth", () => {
   });
 });
 
+describe("recent pull requests", () => {
+  const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+  it("keeps open ones as listed and merged ones since the cutoff, newest merge first", async () => {
+    const paths: string[] = [];
+    const pull = (number: number, merged_at: string | null) => ({ number, title: `t${number}`, draft: false, user: { login: "u" }, merged_at });
+    const fakeFetch = (async (url: string | URL | Request) => {
+      const path = String(url).replace("https://api.github.com", "");
+      if (path.endsWith("/installation")) return Response.json({ id: 42 });
+      if (path.endsWith("/access_tokens")) return Response.json({ token: "t", expires_at: "2099-01-01T00:00:00Z" });
+      paths.push(path);
+      if (path.includes("state=open")) return Response.json([pull(9, null)]);
+      return Response.json([pull(1, "2026-01-05T00:00:00Z"), pull(2, null), pull(3, "2026-01-01T00:00:00Z"), pull(4, "2026-01-08T00:00:00Z"), pull(5, "2026-01-06T00:00:00Z")]);
+    }) as typeof fetch;
+    const app = new GitHubApp({ appId: "1", privateKey: parsePrivateKey(pem), fetch: fakeFetch });
+    const recent = await app.listRecentPulls("o/r", "2026-01-03T00:00:00.000Z", 2);
+    expect(recent.open.map((p) => p.number)).toEqual([9]);
+    // #2 was closed unmerged and #3 merged before the cutoff; the limit keeps the newest two merges.
+    expect(recent.merged.map((p) => p.number)).toEqual([4, 5]);
+    expect(paths).toEqual([
+      "/repos/o/r/pulls?state=open&sort=created&direction=desc&per_page=2",
+      "/repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100",
+    ]);
+  });
+});
+
 describe("review threads over GraphQL", () => {
   const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 

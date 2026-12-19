@@ -58,11 +58,20 @@ export interface PullRequest {
   state: string;
   draft: boolean;
   title: string;
+  created_at: string;
   body: string | null;
   html_url: string;
   user: { login: string };
   head: { sha: string; ref: string; repo: { full_name: string } | null };
   base: { sha: string; ref: string; repo: { full_name: string; default_branch: string } };
+}
+
+export interface PullSummary {
+  number: number;
+  title: string;
+  draft: boolean;
+  user: { login: string } | null;
+  merged_at: string | null;
 }
 
 export interface PullReview {
@@ -351,6 +360,36 @@ export class GitHubApp {
 
   getPull(fullName: string, number: number): Promise<PullRequest> {
     return this.request(fullName, "GET", `${this.repoPath(fullName)}/pulls/${number}`);
+  }
+
+  /**
+   * The newest `limit` open pull requests, and the newest `limit` merged at or
+   * after `mergedSince` (ISO time), newest merge first. Merges are read from
+   * the 100 most recently updated closed pull requests: a pull request's
+   * update time is never before its merge time, so that holds every recent
+   * merge unless over 100 pull requests were closed or touched since.
+   */
+  async listRecentPulls(
+    fullName: string,
+    mergedSince: string,
+    limit = 50,
+  ): Promise<{ open: PullSummary[]; merged: PullSummary[] }> {
+    const base = `${this.repoPath(fullName)}/pulls`;
+    const open = await this.request<PullSummary[]>(
+      fullName,
+      "GET",
+      `${base}?state=open&sort=created&direction=desc&per_page=${limit}`,
+    );
+    const closed = await this.request<PullSummary[]>(
+      fullName,
+      "GET",
+      `${base}?state=closed&sort=updated&direction=desc&per_page=100`,
+    );
+    const merged = closed
+      .filter((pull) => pull.merged_at !== null && pull.merged_at >= mergedSince)
+      .sort((a, b) => (b.merged_at ?? "").localeCompare(a.merged_at ?? ""))
+      .slice(0, limit);
+    return { open, merged };
   }
 
   listPullCommits(fullName: string, number: number): Promise<PullCommit[]> {
