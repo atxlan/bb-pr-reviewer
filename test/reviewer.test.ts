@@ -897,7 +897,7 @@ describe("ReviewService", () => {
         ];
         await pushAt(SHA2);
         expect(t.store.get(2)!.disputed).toEqual(["R1"]);
-        expect(t.spawned[1]!.prompt).toContain("R1 disputed by agent-bot[bot]:\nmisread, see a.cs:2");
+        expect(t.spawned[1]!.prompt).toContain("R1 disputed by agent-bot[bot] (a bot):\nmisread, see a.cs:2");
       });
 
       it("ignores a bot's dispute when no bot is listed", async () => {

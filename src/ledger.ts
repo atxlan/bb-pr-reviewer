@@ -85,6 +85,8 @@ export interface DisputeThread {
 export interface Dispute {
   itemId: string;
   author: string;
+  /** The dispute came from a bot account, so it is not a person's statement of intent. */
+  byBot?: boolean;
   reason: string;
 }
 
@@ -111,7 +113,7 @@ export function collectDisputes(
       if (!mayDispute(reply)) continue;
       const reason = parseDispute(reply.body);
       if (reason === null) continue;
-      disputes.set(itemId, { itemId, author: reply.author, reason });
+      disputes.set(itemId, { itemId, author: reply.author, ...(reply.authorIsBot ? { byBot: true } : {}), reason });
       break;
     }
   }
