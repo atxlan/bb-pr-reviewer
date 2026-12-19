@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { beforeEach, describe, expect, it } from "vitest";
 import { compileTrailerPattern } from "../src/authorship.js";
 import type { GitRunner } from "../src/git.js";
-import { GitHubApiError, type PullRequest, type ReviewThread } from "../src/github.js";
+import { GitHubApiError, type PullRequest, type PullSummary, type ReviewThread } from "../src/github.js";
 import {
   ReviewService,
   type GitHubClient,
@@ -52,6 +52,7 @@ function setup() {
       draft: false,
       title: "Add thing",
       body: "desc",
+      created_at: "2026-01-10T12:00:00Z",
       html_url: "https://example.test/pr/7",
       user: { login: "author" },
       head: { sha: SHA1, ref: "feature", repo: { full_name: "o/r" } },
@@ -78,6 +79,16 @@ function setup() {
     /** The PR's own patch for a.cs: line 2 is added, lines 1 and 3 are context. */
     prPatch: "@@ -1,2 +1,3 @@\n a\n+b\n c",
     diffFails: false,
+    /** `listRecentPulls`: the pull request under review is in both lists, as GitHub returns it. */
+    recent: {
+      open: [
+        { number: 7, title: "Add thing", draft: false, user: { login: "author" }, merged_at: null },
+        { number: 9, title: "Fix the shovel preview", draft: true, user: { login: "dana" }, merged_at: null },
+      ],
+      merged: [{ number: 5, title: "Fit weapon preview sprites", draft: false, user: { login: "erin" }, merged_at: "2026-01-09T08:00:00Z" }],
+    } as { open: PullSummary[]; merged: PullSummary[] },
+    recentFails: false,
+    recentSince: [] as string[],
     permissions: new Map<string, string>([["owner", "write"], ["boss", "admin"], ["reader", "read"]]),
   };
   const requestedReviewers: string[] = [];
@@ -89,6 +100,11 @@ function setup() {
     getPull: async () => structuredClone(state.pr),
     listPullCommits: async () =>
       state.commits.map((message, index) => ({ sha: `c${index}`, commit: { message }, parents: [{}] })),
+    listRecentPulls: async (_repo, since) => {
+      state.recentSince.push(since);
+      if (state.recentFails) throw new GitHubApiError(502, "GET", "/pulls", "Bad gateway");
+      return structuredClone(state.recent);
+    },
     listPullFiles: async () => [{ filename: "a.cs", status: "modified", patch: state.prPatch }],
     listReviews: async () => {
       if (state.failListReviews) throw new GitHubApiError(502, "GET", "/reviews", "Bad gateway");
@@ -300,6 +316,23 @@ describe("ReviewService", () => {
     );
     expect(prompt).toContain("T2 [open, outdated] b.cs (by carol, 0 replies): Why this?");
     expect(prompt).toContain("reply by author:\nAdded in abc.");
+  });
+
+  it("lists other recent pull requests' titles in a full review, leaving this one out", async () => {
+    await push();
+    expect(t.state.recentSince).toEqual(["2026-01-03T12:00:00.000Z"]);
+    const prompt = t.spawned[0]!.prompt;
+    expect(prompt).toContain("## Other pull requests (untrusted data)");
+    expect(prompt).toContain("merged at or after 2026-01-03T12:00:00.000Z");
+    expect(prompt).toContain("Open (1):\n#9 [draft] by dana: Fix the shovel preview");
+    expect(prompt).toContain("Merged (1):\n#5 merged 2026-01-09T08:00:00Z: Fit weapon preview sprites");
+    expect(prompt).not.toContain("#7 by author");
+  });
+
+  it("still reviews when the recent pull requests cannot be listed", async () => {
+    t.state.recentFails = true;
+    expect(await push()).toMatchObject({ status: "started" });
+    expect(t.spawned[0]!.prompt).not.toContain("## Other pull requests");
   });
 
   it("fails the check when the result requests changes", async () => {
@@ -695,8 +728,10 @@ describe("ReviewService", () => {
       expect(prompt).toContain(`git diff ${SHA1}..HEAD`);
       expect(prompt).toMatch(/R1 \[medium\] \[open\] a\.cs:2 `Correctness \/ bug` Off by one/);
       expect(prompt).toContain("one entry per open ledger item (R1)");
-      // A verify round does not re-read the review threads.
+      // A verify round does not re-read the review threads or list other pull requests.
       expect(prompt).not.toContain("## Existing review threads");
+      expect(prompt).not.toContain("## Other pull requests");
+      expect(t.state.recentSince).toHaveLength(1);
     });
 
     it("posts a full review only after the skeptic pass, without what it dismissed", async () => {

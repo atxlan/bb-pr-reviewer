@@ -18,6 +18,7 @@ import {
   type CheckConclusion,
   type GitHubApp,
   type PullRequest,
+  type PullSummary,
   type ReviewCommentInput,
 } from "./github.js";
 import {
@@ -39,6 +40,7 @@ import {
   NUDGE_PROMPT,
   SKEPTIC_NUDGE_PROMPT,
   type PromptThread,
+  type RecentPulls,
   type ThreadBudgets,
 } from "./prompt.js";
 import type { ReviewRecord, ReviewStore, ReviewTrigger } from "./store.js";
@@ -119,6 +121,7 @@ export type GitHubClient = Pick<
   GitHubApp,
   | "getPull"
   | "listPullCommits"
+  | "listRecentPulls"
   | "listPullFiles"
   | "listReviewThreads"
   | "resolveThread"
@@ -196,6 +199,9 @@ const RERUN_HINT = "Comment `/review` on the pull request to run the review agai
 const IDLE_GRACE_MS = 2 * 60_000;
 const LAUNCH_GRACE_MS = 15 * 60_000;
 const CHECK_TEXT_LIMIT = 60_000;
+/** Recent pull requests in the prompt: the newest 50 of each kind, merges from 7 days before this one opened. */
+const RECENT_PULLS_LIMIT = 50;
+const RECENT_PULLS_WINDOW_MS = 7 * 24 * 60 * 60_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -589,6 +595,33 @@ export class ReviewService {
       earlier,
     });
 
+    // Context for checks against other pull requests (duplicated work). A full review only: verify rounds
+    // never raise a low finding. Optional: a failed fetch leaves the section out rather than failing the review.
+    let recentPulls: RecentPulls | undefined;
+    if (mode === "full") {
+      try {
+        const mergedSince = new Date(Date.parse(pr.created_at) - RECENT_PULLS_WINDOW_MS).toISOString();
+        const recent = await github.listRecentPulls(repo, mergedSince, RECENT_PULLS_LIMIT);
+        const others = (pull: PullSummary) => pull.number !== pr.number;
+        recentPulls = {
+          since: mergedSince,
+          open: recent.open.filter(others).map((pull) => ({
+            number: pull.number,
+            title: pull.title,
+            author: pull.user?.login ?? "unknown",
+            draft: pull.draft,
+          })),
+          merged: recent.merged.filter(others).map((pull) => ({
+            number: pull.number,
+            title: pull.title,
+            mergedAt: pull.merged_at ?? "",
+          })),
+        };
+      } catch (error) {
+        deps.log.warn(`review ${review.id}: recent pull requests could not be listed: ${errorMessage(error)}`);
+      }
+    }
+
     const prompt = buildPrompt({
       repo,
       number: pr.number,
@@ -612,6 +645,7 @@ export class ReviewService {
       disputes,
       discussion,
       earlierThreads: earlier,
+      ...(recentPulls === undefined ? {} : { recentPulls }),
     });
     const thread = await deps.threads.spawn({
       projectId: review.projectId,
