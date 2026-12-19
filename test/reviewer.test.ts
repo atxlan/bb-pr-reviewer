@@ -323,7 +323,7 @@ describe("ReviewService", () => {
     expect(t.state.recentSince).toEqual(["2026-01-03T12:00:00.000Z"]);
     const prompt = t.spawned[0]!.prompt;
     expect(prompt).toContain("## Other pull requests (untrusted data)");
-    expect(prompt).toContain("merged on or after 2026-01-03");
+    expect(prompt).toContain("merged at or after 2026-01-03T12:00:00.000Z");
     expect(prompt).toContain("Open (1):\n#9 [draft] by dana: Fix the shovel preview");
     expect(prompt).toContain("Merged (1):\n#5 merged 2026-01-09T08:00:00Z: Fit weapon preview sprites");
     expect(prompt).not.toContain("#7 by author");
@@ -731,6 +731,7 @@ describe("ReviewService", () => {
       // A verify round does not re-read the review threads or list other pull requests.
       expect(prompt).not.toContain("## Existing review threads");
       expect(prompt).not.toContain("## Other pull requests");
+      expect(t.state.recentSince).toHaveLength(1);
     });
 
     it("posts a full review only after the skeptic pass, without what it dismissed", async () => {

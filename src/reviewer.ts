@@ -604,7 +604,7 @@ export class ReviewService {
         const recent = await github.listRecentPulls(repo, mergedSince, RECENT_PULLS_LIMIT);
         const others = (pull: PullSummary) => pull.number !== pr.number;
         recentPulls = {
-          since: mergedSince.slice(0, 10),
+          since: mergedSince,
           open: recent.open.filter(others).map((pull) => ({
             number: pull.number,
             title: pull.title,
