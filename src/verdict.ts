@@ -205,7 +205,7 @@ export function renderFinding(id: string, finding: Finding): string {
 
 export const DISPUTE_HINT =
   "**To dispute a blocking finding**, reply on its thread with a line starting `dispute: <reason>` " +
-  "(a \"Do not flag\" clause, such as a deliberate change the description states where the rulebook allows it; code the pull request does not change; a misread; or a duplicate). " +
+  "(a \"Do not flag\" clause, such as a change a person states is deliberate, where the rulebook allows it; code the pull request does not change; a misread; or a duplicate). " +
   "The next review (a push or `/review`) rules on it once. Replies without the `dispute:` prefix are read as discussion only.";
 
 export interface RoundLimit {
