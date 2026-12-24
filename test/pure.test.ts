@@ -149,6 +149,27 @@ describe("verdict", () => {
     expect(dismissed).toEqual([expect.objectContaining({ reason: "unchanged-code" })]);
   });
 
+  it("lets the skeptic lower a finding to low, saying why, but not raise or drop it that way", () => {
+    const findings = submission({
+      findings: [
+        { severity: "high", rule: "", title: "A", body: "a" },
+        { severity: "medium", rule: "", title: "B", body: "b" },
+        { severity: "low", rule: "", title: "C", body: "c" },
+      ],
+    }).findings;
+    const { kept, dismissed } = applySkeptic(findings, {
+      dismissals: [],
+      downgrades: [
+        { finding: 2, explanation: "Needs 100 open PRs." },
+        { finding: 3, explanation: "Already low." },
+      ],
+    });
+    expect(dismissed).toEqual([]);
+    expect(kept.map((finding) => finding.severity)).toEqual(["high", "low", "low"]);
+    expect(kept[1]!.body).toBe("b\n\n_Lowered from medium by the skeptic pass: Needs 100 open PRs._");
+    expect(kept[2]!.body).toBe("c");
+  });
+
   it("renders a body that cannot mention users, with the ledger and informational scores", () => {
     const result = submission({ summary: "Ping @mrooney please" });
     const items = [item("medium", "open"), item("low", "open", "R2")];
@@ -763,7 +784,7 @@ describe("prompt", () => {
     expect(prompt).toContain("a `high` or `medium` problem that points at a line this push added");
     expect(prompt).toContain("whether the push broke existing code or added something new");
     expect(prompt).not.toContain("## Existing review threads");
-    expect(prompt).not.toContain("submit_skeptic_pass");
+    expect(prompt).toContain("submit_skeptic_pass");
   });
 
   it("tells a full review about the skeptic pass and the closed ledger items", () => {
@@ -777,7 +798,8 @@ describe("prompt", () => {
     expect(prompt).not.toContain("`items`:");
     const skeptic = buildSkepticPrompt([{ severity: "low", rule: "A / b", title: "T", body: "B", path: "x.cs", line: 2 }]);
     expect(skeptic).toContain("F1 [low] x.cs:2 `A / b` T");
-    expect(skeptic).toContain("never dismiss a finding");
+    expect(skeptic).toContain("it never dismisses one");
+    expect(skeptic).toContain("`downgrades`");
   });
 
   it("omits the threads section when there are none", () => {

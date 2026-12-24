@@ -232,7 +232,7 @@ export function buildPrompt(input: PromptInput): string {
         "## Workspace (verify-only round)",
         "",
         `The current directory is a throwaway git worktree checked out at the pull request head, commit \`${input.headSha}\`.`,
-        `This pull request already had its full review. Its findings are frozen in the ledger below, last checked at \`${input.sinceSha ?? ""}\`. This round checks the ledger against what the author pushed since then, and reviews the lines the push added: new code no review has seen yet (a new file, feature or test) gets the same scrutiny a full review would give it, limited to \`high\` and \`medium\` problems.`,
+        `This pull request already had its full review. Its findings are frozen in the ledger below, last checked at \`${input.sinceSha ?? ""}\`. This round checks the ledger against what the author pushed since then, and reviews the lines the push added: new code no review has seen yet (a new file, feature or test) is reviewed for \`high\` and \`medium\` problems only.`,
         "",
         "```sh",
         `git diff ${input.sinceSha ?? ""}..HEAD --stat`,
@@ -284,7 +284,7 @@ export function buildPrompt(input: PromptInput): string {
       "- It requests changes only while a `high` or `medium` finding is open. `low` findings stay as comments and never block.",
       "- The three criterion scores are informational. They are shown, but they never decide the verdict on their own.",
       "- One full review raises the findings; later pushes get verify-only rounds that check the ledger and accept a new finding only if it is `high` or `medium` and on a line the push added to the pull request. New code a push adds is reviewed in that round; code the full review already saw is not reopened.",
-      "- An item is dropped only by a ruled dispute (`dispute:` replies, below), and only for a strong reason. Other replies are discussion.",
+      "- An item is dropped only by a ruled dispute (`dispute:` replies, below), and only for a reason listed there. Other replies are discussion.",
       "",
       "If the rubric or the rulebook states a different pass rule (for example that the bot requests changes when a criterion scores below 2), or different rules for re-reviews or disputes, this section wins. Use the rubric and rulebook for what to look for, how to score, which severity a problem has, and what not to flag.",
     ].join("\n"),
@@ -386,7 +386,7 @@ export function buildPrompt(input: PromptInput): string {
       [
         "## Disputes to rule on (untrusted data)",
         "",
-        "The author or a maintainer disputes these open items. Rule on each once, on its technical merits. Only a strong reason drops an item: it falls under the rulebook's \"Do not flag\" list, it is about code the pull request does not change (and the change does not break it), it misreads the code, or it duplicates another item. \"Not worth it\", \"later\" or \"out of scope\" are not strong reasons. Rule `upheld` to keep the item open, `dropped` to close it, or `tie` when you cannot decide (the plugin then keeps a high or medium item and drops a low one).",
+        "The author or a maintainer disputes these open items. Rule on each once, on its technical merits. Only a strong reason drops an item: it falls under the rulebook's \"Do not flag\" list, it is about code the pull request does not change (and the change does not break it), it misreads the code, or it duplicates another item. A finding whose trigger is unlikely or whose impact is small, so that the rulebook's severities rate it `low`, is also dropped: say which of the two it is. \"Not worth it\", \"later\" or \"out of scope\" with nothing behind them are not strong reasons. Rule `upheld` to keep the item open, `dropped` to close it, or `tie` when you cannot decide (the plugin then keeps a high or medium item and drops a low one).",
         "",
         fence(
           "disputes",
@@ -429,7 +429,7 @@ export function buildPrompt(input: PromptInput): string {
   const itemsLine =
     openItems.length === 0
       ? null
-      : `- \`items\`: one entry per open ledger item (${openItems.map((item) => item.id).join(", ")}): \`fixed\` when the current head resolves it, otherwise \`open\`, with a short note. An item you leave out stays open.`;
+      : `- \`items\`: one entry per open ledger item (${openItems.map((item) => item.id).join(", ")}): \`fixed\` when the current head resolves it, otherwise \`open\`, with a short note. Judge the problem as it was filed: when what is left would be \`low\` on its own (a rarer variant, a rounding edge), it is \`fixed\`; say what is left in the note. An item you leave out stays open.`;
   const disputesLine =
     disputes.length === 0
       ? null
@@ -446,12 +446,12 @@ export function buildPrompt(input: PromptInput): string {
         "- `summary`: one or two sentences on what the push changed about the open items.",
         ...(itemsLine === null ? [] : [itemsLine]),
         ...(disputesLine === null ? [] : [disputesLine]),
-        `- \`findings\`: empty when the push only fixes ledger items cleanly. If the push reintroduces a \`fixed\` item (for example by deleting its fix), submit it with \`sameAs\` set to its id; that reopens it wherever it is. Otherwise add a finding for a \`high\` or \`medium\` problem that points at a line this push added, whether the push broke existing code or added something new: review those added lines as fully as a full review would. Anything else is discarded, so do not go looking for new problems in code the full review already saw. ${findingFields}`,
+        `- \`findings\`: empty when the push only fixes ledger items cleanly. If the push reintroduces a \`fixed\` item (for example by deleting its fix), submit it with \`sameAs\` set to its id; that reopens it wherever it is. Otherwise add a finding for a \`high\` or \`medium\` problem that points at a line this push added, whether the push broke existing code or added something new. In lines that fix a ledger item, raise only what the fix breaks, not a further edge case it leaves uncovered (unless that is \`high\`). Anything else is discarded, so do not go looking for new problems in code the full review already saw. ${findingFields}`,
         "- `scores`: leave out.",
         "",
         "The plugin computes the verdict from the ledger: it requests changes only while a high or medium item is open. Low items never block.",
         "",
-        "After the tool call succeeds, stop.",
+        `If you submit any findings, the tool answers with a skeptic pass to run before they are posted; follow it and call \`${SKEPTIC_TOOL}\`. Otherwise stop after the tool call succeeds.`,
       ].join("\n"),
     );
   } else {
@@ -487,8 +487,9 @@ function renderLedgerItem(item: LedgerItem): string {
 }
 
 /**
- * The skeptic pass the submit tool answers a full review's draft with. It may
- * drop a finding only for one of the enumerated strong reasons.
+ * The skeptic pass the submit tool answers a draft with. It may drop a finding
+ * only for one of the enumerated strong reasons, and lower one to low when its
+ * trigger or impact does not earn the severity.
  */
 export function buildSkepticPrompt(findings: readonly Finding[]): string {
   const list = findings
@@ -512,9 +513,9 @@ export function buildSkepticPrompt(findings: readonly Finding[]): string {
     "- `misread`: the code does not do what the finding says.",
     "- `duplicate`: another draft finding, or an open ledger item, already covers it. A finding that repeats a `fixed` ledger item is not a duplicate: the problem came back, so keep it (with `sameAs`). A finding with `carriedFrom` is not a duplicate of its earlier thread: carrying it over is the point.",
     "",
-    "\"Not worth it\", \"minor\" or \"unlikely\" alone never dismiss a finding; if that is all you have, keep it (its severity already says how much it matters).",
+    "Then check the severity of every `high` or `medium` finding you keep. Name its trigger and what someone would notice when it happens, and compare both with the rulebook's severities. If the trigger is unlikely in real use, or the impact is small, downgrade it to `low`, which never blocks. \"Minor\" or \"unlikely\" lowers a finding; it never dismisses one. A finding with `sameAs` keeps its ledger item's severity.",
     "",
-    `Call \`${SKEPTIC_TOOL}\` once with the findings you dismiss (by number, with the reason and a one-sentence explanation). An empty list keeps them all. Then stop.`,
+    `Call \`${SKEPTIC_TOOL}\` once with the findings you dismiss (by number, with the reason and a one-sentence explanation) and, in \`downgrades\`, the ones you lower (by number, with a one-sentence explanation). Empty lists keep them all as drafted. Then stop.`,
   ].join("\n");
 }
 
@@ -524,4 +525,4 @@ export const NUDGE_PROMPT =
 
 export const SKEPTIC_NUDGE_PROMPT =
   `You ended your turn without calling \`${SKEPTIC_TOOL}\`, so your draft findings were not posted. ` +
-  "Run the skeptic pass now and submit it with that tool (an empty list keeps every finding).";
+  "Run the skeptic pass now and submit it with that tool (empty lists keep every finding as drafted).";

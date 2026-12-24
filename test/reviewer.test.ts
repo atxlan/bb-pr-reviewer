@@ -219,7 +219,7 @@ function setup() {
     now: () => now,
   });
   /**
-   * Submit a result as the reviewer would: a full review with findings is a
+   * Submit a result as the reviewer would: a review with findings is a
    * draft, so run the skeptic pass with `dismiss` (finding numbers) after it.
    */
   const finish = async (threadId: string, submission: Submission, dismiss: number[] = []) => {
@@ -757,6 +757,17 @@ describe("ReviewService", () => {
       expect(t.reviews[0]!.comments).toHaveLength(1);
       expect(t.reviews[0]!.body).toContain("1 draft finding(s) dismissed by the skeptic pass");
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.title)).toEqual(["Guard"]);
+    });
+
+    it("runs the skeptic pass in a verify round, where a downgraded finding does not block", async () => {
+      await push();
+      await t.finish("thr_1", pass);
+      await pushAt(SHA2);
+      expect((await t.service.submit("thr_2", verifyResult({ findings: medium().findings }))).message).toContain("Draft recorded");
+      expect(t.reviews).toHaveLength(1);
+      await t.service.submitSkeptic("thr_2", { dismissals: [], downgrades: [{ finding: 1, explanation: "Contrived input." }] });
+      expect(t.reviews[1]!.event).toBe("APPROVE");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.severity)).toEqual(["low", "low"]);
     });
 
     it("reopens a fixed item even when the skeptic dismisses its repeat as a duplicate", async () => {

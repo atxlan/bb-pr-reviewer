@@ -663,9 +663,9 @@ export class ReviewService {
   }
 
   /**
-   * The reviewer thread's structured result, already schema-validated. A full
-   * review with findings is held as a draft and answered with the skeptic
-   * pass; everything else is posted now.
+   * The reviewer thread's structured result, already schema-validated. A review
+   * with findings, full or verify-only, is held as a draft and answered with
+   * the skeptic pass; one without is posted now.
    */
   async submit(threadId: string, submission: Submission): Promise<SubmitOutcome> {
     const { deps } = this;
@@ -691,7 +691,7 @@ export class ReviewService {
           "carry each one that still applies into `findings` with `carriedFrom`, or list it in `earlierThreads` as `fixed` or `wrong` with a note. Submit again.",
       };
     }
-    if (review.mode === "full" && submission.findings.length > 0) {
+    if (submission.findings.length > 0) {
       // Conditional on still running, so a superseded review cannot take a draft.
       const drafted = deps.store.transition(review.id, "running", "running", { draft: JSON.stringify(submission) });
       if (!drafted) return { ok: false, message: "This review is no longer running; nothing was recorded." };
@@ -707,7 +707,7 @@ export class ReviewService {
     return { ok: true, message: "Review recorded. Stop now; there is nothing else to do." };
   }
 
-  /** The skeptic pass over a full review's draft: drop what it dismissed, post the rest. */
+  /** The skeptic pass over a draft: drop what it dismissed, lower what it downgraded, post the rest. */
   async submitSkeptic(threadId: string, pass: SkepticPass): Promise<SubmitOutcome> {
     const { deps } = this;
     const review = deps.store.byThread(threadId);
