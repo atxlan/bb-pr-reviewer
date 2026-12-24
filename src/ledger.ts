@@ -225,7 +225,9 @@ export interface ApplyResult {
   ledger: Ledger;
   /** New items, each with the finding it came from, to post. */
   raised: Array<{ item: LedgerItem; finding: Finding }>;
-  /** Items this review marked fixed, reopened, or ruled on. */
+  /** New explanations for existing items, including nonblocking leftovers in full reviews. */
+  updates: Array<{ id: string; finding: Finding }>;
+  /** Items this review marked fixed, reopened, promoted, or ruled on. */
   changed: LedgerItem[];
   /** Verify-mode findings refused: low, or outside the lines the push changed. */
   rejected: Finding[];
@@ -265,20 +267,30 @@ export function applyReview(input: ApplyInput): ApplyResult {
     items.find((item) => sameFinding(item, finding));
   // Snapshot before processing repeats so a low duplicate cannot mask a later blocking regression.
   const fixed = new Set(items.filter((item) => item.status === "fixed"));
-  const reopen = (item: LedgerItem, finding: Finding) => {
-    item.status = "open";
+  const raised: ApplyResult["raised"] = [];
+  const updates = new Map<string, Finding>();
+  const applyRepeat = (item: LedgerItem, finding: Finding) => {
+    if (item.status === "fixed") {
+      item.status = "open";
+      updates.delete(item.id);
+      changed.add(item);
+    }
     if (item.severity === "low" && finding.severity !== "low") {
       item.severity = finding.severity;
       item.body = finding.body;
+      const fresh = raised.find((entry) => entry.item === item);
+      if (fresh) fresh.finding = finding;
+      else {
+        updates.set(item.id, finding);
+        changed.add(item);
+      }
     }
-    changed.add(item);
   };
   for (const finding of input.duplicates ?? []) {
     const same = matchFor(finding);
-    if (same && fixed.has(same) && !isLeftover(same, finding)) reopen(same, finding);
+    if (same && fixed.has(same) && !isLeftover(same, finding)) applyRepeat(same, finding);
   }
 
-  const raised: ApplyResult["raised"] = [];
   const rejected: Finding[] = [];
   const suppressed: Finding[] = [];
   for (const finding of input.submission.findings) {
@@ -296,8 +308,10 @@ export function applyReview(input: ApplyInput): ApplyResult {
     if (same !== undefined) {
       if (same.status === "disputed-dropped") {
         suppressed.push(finding);
-      } else if (reopens) {
-        reopen(same, finding);
+      } else if (same.status === "fixed" && isLeftover(same, finding)) {
+        updates.set(same.id, finding);
+      } else {
+        applyRepeat(same, finding);
       }
       continue;
     }
@@ -320,6 +334,7 @@ export function applyReview(input: ApplyInput): ApplyResult {
   return {
     ledger: { reviewedSha: input.headSha, nextId, items },
     raised,
+    updates: Array.from(updates, ([id, finding]) => ({ id, finding })),
     changed: [...changed],
     rejected,
     suppressed,

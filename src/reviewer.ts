@@ -814,6 +814,7 @@ export class ReviewService {
           authorship: review.authorship ?? "unknown",
           headSha: review.sha,
           items: applied.ledger.items,
+          updates: applied.updates,
           generalFindings,
           inlineCount,
           dismissed,

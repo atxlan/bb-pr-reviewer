@@ -66,7 +66,7 @@ export const findingSchema = z.object({
     .optional()
     .describe("First line of a multi-line range in the new version of the file"),
   sameAs: ITEM_ID.optional().describe(
-    "The ledger item id (`R3`) this finding repeats, if any. A repeat of an open item adds nothing; a repeat of a fixed item reopens it (a regression); a dropped item stays dropped.",
+    "The ledger item id (`R3`) this finding repeats, if any. Report an open low that now blocks with its current severity. Regressions reopen fixed items. Low leftovers and dropped items stay closed.",
   ),
   carriedFrom: THREAD_ID.optional().describe(
     "The earlier review thread (`T3`) this finding carries into the ledger, when the prompt asks you to carry over findings posted before the ledger existed.",
@@ -267,6 +267,7 @@ export interface ReviewBodyInput {
   items: readonly LedgerItem[];
   /** New findings that could not be anchored to a diff line, with their item id. */
   generalFindings: ReadonlyArray<{ id: string; finding: Finding }>;
+  updates?: ReadonlyArray<{ id: string; finding: Finding }>;
   inlineCount: number;
   /** Findings the skeptic pass dismissed before posting. */
   dismissed?: ReadonlyArray<{ finding: Finding; reason: string }>;
@@ -329,6 +330,10 @@ export function renderReviewBody(input: ReviewBodyInput): string {
     if (verdict.verdict === "request_changes") lines.push(DISPUTE_HINT, "");
   } else {
     lines.push("No findings.", "");
+  }
+  if (input.updates?.length) {
+    lines.push("### Updates to earlier findings", "");
+    for (const { id, finding } of input.updates) lines.push(`- ${renderFinding(id, finding)}`, "");
   }
   if (input.generalFindings.length > 0) {
     lines.push(input.inlineCount > 0 ? "### New findings not attached to a diff line" : "### New findings", "");

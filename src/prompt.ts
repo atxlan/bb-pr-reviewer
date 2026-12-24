@@ -354,7 +354,7 @@ export function buildPrompt(input: PromptInput): string {
       [
         "## Findings ledger",
         "",
-        "Every finding this reviewer has raised on this pull request, with its id and status. To repeat an item, set `sameAs` to its id instead of filing it as new.",
+        "Every finding this reviewer has raised on this pull request, with its id and status. To repeat an item, set `sameAs` to its id instead of filing it as new. If an open low now warrants high or medium severity, submit it with `sameAs` and explain what changed.",
         "",
         "- `disputed-dropped` items are closed for good: never raise one again, in any wording.",
         "- A `fixed` item that the code now reintroduces is a regression: submit it as a finding with `sameAs` set to its id and rate its severity by the current impact and trigger, so the ledger reopens it. Do not leave a regression out because the item was fixed before.",
@@ -511,7 +511,7 @@ export function buildSkepticPrompt(findings: readonly Finding[]): string {
     "- `do-not-flag`: it falls under the rulebook's \"Do not flag\" list.",
     "- `unchanged-code`: it is about code this pull request does not change, and the change does not break it.",
     "- `misread`: the code does not do what the finding says.",
-    "- `duplicate`: another draft finding, or an open ledger item, already covers it. A finding that repeats a `fixed` ledger item is not a duplicate: the problem came back, so keep it (with `sameAs`). A finding with `carriedFrom` is not a duplicate of its earlier thread: carrying it over is the point.",
+    "- `duplicate`: another draft finding, or an open ledger item, already covers it. Keep a finding that shows an open low now blocks. A finding that repeats a `fixed` ledger item is not a duplicate: the problem came back, so keep it (with `sameAs`). A finding with `carriedFrom` is not a duplicate of its earlier thread: carrying it over is the point.",
     "",
     "Then check the severity of every `high` or `medium` finding you keep. Name its trigger and what someone would notice when it happens, and compare both with the rulebook's severities. Downgrade a `medium` to `low`, which never blocks, if its trigger is unlikely in real use or its impact is small. Downgrade a `high` only if its trigger is contrived or its impact is small; a rare trigger is not enough. \"Minor\" or \"unlikely\" never dismisses a finding.",
     "",

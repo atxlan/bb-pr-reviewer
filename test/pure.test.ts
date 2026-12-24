@@ -311,6 +311,30 @@ describe("ledger", () => {
     expect(result.raised).toEqual([]);
   });
 
+  it.each(["full", "verify"] as const)("promotes open lows that now block in %s mode", (mode) => {
+    const result = applyReview({
+      ledger: ledger([
+        { id: "R1", severity: "low" },
+        { id: "R2", severity: "low", status: "disputed-upheld" },
+        { id: "R3", severity: "low" },
+      ]),
+      mode,
+      headSha: "h".repeat(40),
+      submission: {
+        summary: "x",
+        findings: [finding({ sameAs: "R1" }), finding({ sameAs: "R2" }), finding({ sameAs: "R3", line: 6 })],
+      },
+      disputed: [],
+      pushLines: new Map([["a.cs", new Set([5])]]),
+    });
+    expect(result.ledger.items.map(({ status, severity }) => [status, severity])).toEqual([
+      ["open", "medium"],
+      ["disputed-upheld", "medium"],
+      ["open", mode === "verify" ? "low" : "medium"],
+    ]);
+    expect(result.updates.map(({ id }) => id)).toEqual(mode === "verify" ? ["R1", "R2"] : ["R1", "R2", "R3"]);
+  });
+
   it("keeps a blocking regression even if a low duplicate reopens the item first", () => {
     const result = applyReview({
       ledger: ledger([{ id: "R1", status: "fixed", severity: "low" }]),

@@ -779,6 +779,20 @@ describe("ReviewService", () => {
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.severity)).toEqual(["low", "low"]);
     });
 
+    it("shows a downgraded leftover in a full review without reopening its blocker", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      t.state.ancestor = false;
+      await pushAt(SHA3);
+      await t.service.submit("thr_3", medium({ sameAs: "R1" }));
+      await t.service.submitSkeptic("thr_3", { dismissals: [], downgrades: [{ finding: 1, explanation: "Rare input." }] });
+      expect(t.reviews[2]!.event).toBe("APPROVE");
+      expect(t.reviews[2]!.body).toContain("Rare input.");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([expect.objectContaining({ id: "R1", status: "fixed" })]);
+    });
+
     it.each(["kept", "duplicate"])("blocks when a fixed downgrade returns as medium (%s)", async (outcome) => {
       await push();
       await t.service.submit("thr_1", medium());
@@ -792,6 +806,7 @@ describe("ReviewService", () => {
         dismissals: outcome === "duplicate" ? [{ finding: 1, reason: "duplicate", explanation: "Same as R1." }] : [],
       });
       expect(t.reviews[2]!.event).toBe("REQUEST_CHANGES");
+      expect(t.reviews[2]!.body).toContain("Now skips the last item on every request.");
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([
         expect.objectContaining({ id: "R1", status: "open", severity: "medium", body: repeat.findings[0]!.body }),
       ]);
