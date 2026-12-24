@@ -199,6 +199,11 @@ function inLines(finding: Finding, lines: CommentableLines): boolean {
   return lines.get(finding.path)?.has(finding.line) === true;
 }
 
+/** A low finding that repeats a high or medium item is what its fix left over, not the problem coming back. */
+function isLeftover(item: LedgerItem, finding: Finding): boolean {
+  return finding.severity === "low" && item.severity !== "low";
+}
+
 export interface ApplyInput {
   ledger: Ledger | null;
   mode: ReviewMode;
@@ -220,7 +225,9 @@ export interface ApplyResult {
   ledger: Ledger;
   /** New items, each with the finding it came from, to post. */
   raised: Array<{ item: LedgerItem; finding: Finding }>;
-  /** Items this review marked fixed, reopened, or ruled on. */
+  /** New explanations for existing items, including nonblocking leftovers in full reviews. */
+  updates: Array<{ id: string; finding: Finding }>;
+  /** Items this review marked fixed, reopened, promoted, or ruled on. */
   changed: LedgerItem[];
   /** Verify-mode findings refused: low, or outside the lines the push changed. */
   rejected: Finding[];
@@ -258,22 +265,39 @@ export function applyReview(input: ApplyInput): ApplyResult {
   const matchFor = (finding: Finding) =>
     (finding.sameAs === undefined ? undefined : byId.get(finding.sameAs)) ??
     items.find((item) => sameFinding(item, finding));
+  // Snapshot before processing repeats so a low duplicate cannot mask a later blocking regression.
+  const fixed = new Set(items.filter((item) => item.status === "fixed"));
+  const raised: ApplyResult["raised"] = [];
+  const updates = new Map<string, Finding>();
+  const applyRepeat = (item: LedgerItem, finding: Finding) => {
+    if (item.status === "fixed") {
+      item.status = "open";
+      updates.delete(item.id);
+      changed.add(item);
+    }
+    if (item.severity === "low" && finding.severity !== "low") {
+      item.severity = finding.severity;
+      item.body = finding.body;
+      const fresh = raised.find((entry) => entry.item === item);
+      if (fresh) fresh.finding = finding;
+      else {
+        updates.set(item.id, finding);
+        changed.add(item);
+      }
+    }
+  };
   for (const finding of input.duplicates ?? []) {
     const same = matchFor(finding);
-    if (same?.status === "fixed") {
-      same.status = "open";
-      changed.add(same);
-    }
+    if (same && fixed.has(same) && !isLeftover(same, finding)) applyRepeat(same, finding);
   }
 
-  const raised: ApplyResult["raised"] = [];
   const rejected: Finding[] = [];
   const suppressed: Finding[] = [];
   for (const finding of input.submission.findings) {
     const same = matchFor(finding);
     // A regression of a fixed item only reopens it, so it cannot widen the review: it skips the
     // line filter (a regression is often a deleted guard, which adds no line).
-    const reopens = same?.status === "fixed";
+    const reopens = same !== undefined && fixed.has(same) && !isLeftover(same, finding);
     if (input.mode === "verify" && !reopens) {
       // Only the fix itself breaking something may add to a frozen list.
       if (finding.severity === "low" || input.pushLines === null || !inLines(finding, input.pushLines)) {
@@ -284,9 +308,10 @@ export function applyReview(input: ApplyInput): ApplyResult {
     if (same !== undefined) {
       if (same.status === "disputed-dropped") {
         suppressed.push(finding);
-      } else if (same.status === "fixed") {
-        same.status = "open";
-        changed.add(same);
+      } else if (same.status === "fixed" && isLeftover(same, finding)) {
+        updates.set(same.id, finding);
+      } else {
+        applyRepeat(same, finding);
       }
       continue;
     }
@@ -309,6 +334,7 @@ export function applyReview(input: ApplyInput): ApplyResult {
   return {
     ledger: { reviewedSha: input.headSha, nextId, items },
     raised,
+    updates: Array.from(updates, ([id, finding]) => ({ id, finding })),
     changed: [...changed],
     rejected,
     suppressed,

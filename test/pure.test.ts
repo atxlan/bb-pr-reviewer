@@ -149,6 +149,39 @@ describe("verdict", () => {
     expect(dismissed).toEqual([expect.objectContaining({ reason: "unchanged-code" })]);
   });
 
+  it("does not reopen a fixed medium for a low leftover, but does for a medium regression", () => {
+    const ledger = { reviewedSha: "a", nextId: 2, items: [item("medium", "fixed")] };
+    const repeat = (severity: "medium" | "low") =>
+      submission({ findings: [{ severity, rule: "x", title: "Again", body: "b", sameAs: "R1" }] });
+    for (const mode of ["full", "verify"] as const) {
+      const apply = (severity: "medium" | "low") =>
+        applyReview({ ledger, mode, headSha: "b", submission: repeat(severity), disputed: [], pushLines: null }).ledger.items;
+      expect(apply("low").map(({ id, status }) => [id, status])).toEqual([["R1", "fixed"]]);
+      expect(apply("medium").map(({ id, status }) => [id, status])).toEqual([["R1", "open"]]);
+    }
+  });
+
+  it("lets the skeptic lower a finding to low, saying why, but not raise or drop it that way", () => {
+    const findings = submission({
+      findings: [
+        { severity: "high", rule: "", title: "A", body: "a" },
+        { severity: "medium", rule: "", title: "B", body: "b" },
+        { severity: "low", rule: "", title: "C", body: "c" },
+      ],
+    }).findings;
+    const { kept, dismissed } = applySkeptic(findings, {
+      dismissals: [],
+      downgrades: [
+        { finding: 2, explanation: "Needs 100 open PRs." },
+        { finding: 3, explanation: "Already low." },
+      ],
+    });
+    expect(dismissed).toEqual([]);
+    expect(kept.map((finding) => finding.severity)).toEqual(["high", "low", "low"]);
+    expect(kept[1]!.body).toBe("b\n\n_Lowered from medium by the skeptic pass: Needs 100 open PRs._");
+    expect(kept[2]!.body).toBe("c");
+  });
+
   it("renders a body that cannot mention users, with the ledger and informational scores", () => {
     const result = submission({ summary: "Ping @mrooney please" });
     const items = [item("medium", "open"), item("low", "open", "R2")];
@@ -276,6 +309,43 @@ describe("ledger", () => {
     });
     expect(result.ledger.items).toEqual([expect.objectContaining({ id: "R1", status: "open" })]);
     expect(result.raised).toEqual([]);
+  });
+
+  it.each(["full", "verify"] as const)("promotes open lows that now block in %s mode", (mode) => {
+    const result = applyReview({
+      ledger: ledger([
+        { id: "R1", severity: "low" },
+        { id: "R2", severity: "low", status: "disputed-upheld" },
+        { id: "R3", severity: "low" },
+      ]),
+      mode,
+      headSha: "h".repeat(40),
+      submission: {
+        summary: "x",
+        findings: [finding({ sameAs: "R1" }), finding({ sameAs: "R2" }), finding({ sameAs: "R3", line: 6 })],
+      },
+      disputed: [],
+      pushLines: new Map([["a.cs", new Set([5])]]),
+    });
+    expect(result.ledger.items.map(({ status, severity }) => [status, severity])).toEqual([
+      ["open", "medium"],
+      ["disputed-upheld", "medium"],
+      ["open", mode === "verify" ? "low" : "medium"],
+    ]);
+    expect(result.updates.map(({ id }) => id)).toEqual(mode === "verify" ? ["R1", "R2"] : ["R1", "R2", "R3"]);
+  });
+
+  it("keeps a blocking regression even if a low duplicate reopens the item first", () => {
+    const result = applyReview({
+      ledger: ledger([{ id: "R1", status: "fixed", severity: "low" }]),
+      mode: "verify",
+      headSha: "h".repeat(40),
+      submission: { summary: "x", findings: [finding({ sameAs: "R1", severity: "high" })] },
+      disputed: [],
+      pushLines: null,
+      duplicates: [finding({ sameAs: "R1", severity: "low" })],
+    });
+    expect(result.changed).toEqual([expect.objectContaining({ id: "R1", status: "open", severity: "high" })]);
   });
 
   it("reopens a fixed item from a dismissed duplicate, but never adds one", () => {
@@ -763,7 +833,7 @@ describe("prompt", () => {
     expect(prompt).toContain("a `high` or `medium` problem that points at a line this push added");
     expect(prompt).toContain("whether the push broke existing code or added something new");
     expect(prompt).not.toContain("## Existing review threads");
-    expect(prompt).not.toContain("submit_skeptic_pass");
+    expect(prompt).toContain("submit_skeptic_pass");
   });
 
   it("tells a full review about the skeptic pass and the closed ledger items", () => {
@@ -777,7 +847,8 @@ describe("prompt", () => {
     expect(prompt).not.toContain("`items`:");
     const skeptic = buildSkepticPrompt([{ severity: "low", rule: "A / b", title: "T", body: "B", path: "x.cs", line: 2 }]);
     expect(skeptic).toContain("F1 [low] x.cs:2 `A / b` T");
-    expect(skeptic).toContain("never dismiss a finding");
+    expect(skeptic).toContain("never dismisses a finding");
+    expect(skeptic).toContain("`downgrades`");
   });
 
   it("omits the threads section when there are none", () => {

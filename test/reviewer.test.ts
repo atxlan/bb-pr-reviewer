@@ -219,7 +219,7 @@ function setup() {
     now: () => now,
   });
   /**
-   * Submit a result as the reviewer would: a full review with findings is a
+   * Submit a result as the reviewer would: a review with findings is a
    * draft, so run the skeptic pass with `dismiss` (finding numbers) after it.
    */
   const finish = async (threadId: string, submission: Submission, dismiss: number[] = []) => {
@@ -757,6 +757,59 @@ describe("ReviewService", () => {
       expect(t.reviews[0]!.comments).toHaveLength(1);
       expect(t.reviews[0]!.body).toContain("1 draft finding(s) dismissed by the skeptic pass");
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.title)).toEqual(["Guard"]);
+    });
+
+    it("posts a downgraded finding of a full review with the reason, and approves", async () => {
+      await push();
+      await t.service.submit("thr_1", medium());
+      await t.service.submitSkeptic("thr_1", { dismissals: [], downgrades: [{ finding: 1, explanation: "Contrived input." }] });
+      expect(t.reviews[0]!.event).toBe("APPROVE");
+      expect(t.reviews[0]!.comments).toEqual([expect.objectContaining({ body: expect.stringContaining("Contrived input.") })]);
+    });
+
+    it("runs the skeptic pass in a verify round, where a downgraded finding does not block", async () => {
+      await push();
+      await t.finish("thr_1", pass);
+      await pushAt(SHA2);
+      expect((await t.service.submit("thr_2", verifyResult({ findings: medium().findings }))).message).toContain("Draft recorded");
+      expect(t.reviews).toHaveLength(1);
+      await t.service.submitSkeptic("thr_2", { dismissals: [], downgrades: [{ finding: 1, explanation: "Contrived input." }] });
+      expect(t.reviews[1]!.event).toBe("APPROVE");
+      expect(t.reviews[1]!.body).toContain("Left out: Off by one.");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.severity)).toEqual(["low", "low"]);
+    });
+
+    it("shows a downgraded leftover in a full review without reopening its blocker", async () => {
+      await push();
+      await t.finish("thr_1", medium());
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      t.state.ancestor = false;
+      await pushAt(SHA3);
+      await t.service.submit("thr_3", medium({ sameAs: "R1" }));
+      await t.service.submitSkeptic("thr_3", { dismissals: [], downgrades: [{ finding: 1, explanation: "Rare input." }] });
+      expect(t.reviews[2]!.event).toBe("APPROVE");
+      expect(t.reviews[2]!.body).toContain("Rare input.");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([expect.objectContaining({ id: "R1", status: "fixed" })]);
+    });
+
+    it.each(["kept", "duplicate"])("blocks when a fixed downgrade returns as medium (%s)", async (outcome) => {
+      await push();
+      await t.service.submit("thr_1", medium());
+      await t.service.submitSkeptic("thr_1", { dismissals: [], downgrades: [{ finding: 1, explanation: "Rare input." }] });
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      await pushAt(SHA3);
+      const repeat = medium({ sameAs: "R1", body: "Now skips the last item on every request." });
+      await t.service.submit("thr_3", verifyResult({ findings: repeat.findings }));
+      await t.service.submitSkeptic("thr_3", {
+        dismissals: outcome === "duplicate" ? [{ finding: 1, reason: "duplicate", explanation: "Same as R1." }] : [],
+      });
+      expect(t.reviews[2]!.event).toBe("REQUEST_CHANGES");
+      expect(t.reviews[2]!.body).toContain("Now skips the last item on every request.");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([
+        expect.objectContaining({ id: "R1", status: "open", severity: "medium", body: repeat.findings[0]!.body }),
+      ]);
     });
 
     it("reopens a fixed item even when the skeptic dismisses its repeat as a duplicate", async () => {

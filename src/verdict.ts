@@ -66,7 +66,7 @@ export const findingSchema = z.object({
     .optional()
     .describe("First line of a multi-line range in the new version of the file"),
   sameAs: ITEM_ID.optional().describe(
-    "The ledger item id (`R3`) this finding repeats, if any. A repeat of an open item adds nothing; a repeat of a fixed item reopens it (a regression); a dropped item stays dropped.",
+    "The ledger item id (`R3`) this finding repeats, if any. Report an open low that now blocks with its current severity. Regressions reopen fixed items. Low leftovers and dropped items stay closed.",
   ),
   carriedFrom: THREAD_ID.optional().describe(
     "The earlier review thread (`T3`) this finding carries into the ledger, when the prompt asks you to carry over findings posted before the ledger existed.",
@@ -127,7 +127,7 @@ export const submissionSchema = z.object({
 export type Finding = z.infer<typeof findingSchema>;
 export type Submission = z.infer<typeof submissionSchema>;
 
-/** The only reasons the skeptic pass may drop a finding for. "Not worth it" is not one. */
+/** The only reasons the skeptic pass may drop a finding for. One that matters little is lowered instead. */
 export const DISMISSAL_REASONS = ["do-not-flag", "unchanged-code", "misread", "duplicate"] as const;
 
 export const skepticSchema = z.object({
@@ -141,23 +141,40 @@ export const skepticSchema = z.object({
     )
     .max(MAX_FINDINGS)
     .describe("Only the findings you can dismiss for one of the four reasons; an empty list keeps them all"),
+  downgrades: z
+    .array(
+      z.object({
+        finding: z.number().int().positive().describe("The draft finding's number: 1 for F1"),
+        explanation: z.string().trim().min(1).max(1000).describe("Why its trigger or impact makes it low"),
+      }),
+    )
+    .max(MAX_FINDINGS)
+    .optional()
+    .describe("Real high or medium findings that the rulebook's severities rate low; they never block"),
 });
 
 export type SkepticPass = z.infer<typeof skepticSchema>;
 
-/** Drop the draft findings the skeptic dismissed; the rest go on. */
+/** Drop the draft findings the skeptic dismissed and lower the ones it downgraded; the rest go on. */
 export function applySkeptic(
   findings: readonly Finding[],
   pass: SkepticPass,
 ): { kept: Finding[]; dismissed: Array<{ finding: Finding; reason: string; explanation: string }> } {
   const byNumber = new Map(pass.dismissals.map((dismissal) => [dismissal.finding, dismissal]));
+  const downgrades = new Map((pass.downgrades ?? []).map((downgrade) => [downgrade.finding, downgrade.explanation]));
   const kept: Finding[] = [];
   const dismissed: Array<{ finding: Finding; reason: string; explanation: string }> = [];
   findings.forEach((finding, index) => {
     const dismissal = byNumber.get(index + 1);
     // A finding carried over from an earlier thread is not a duplicate of that thread.
-    if (dismissal === undefined || (dismissal.reason === "duplicate" && finding.carriedFrom !== undefined)) kept.push(finding);
-    else dismissed.push({ finding, reason: dismissal.reason, explanation: dismissal.explanation });
+    if (dismissal === undefined || (dismissal.reason === "duplicate" && finding.carriedFrom !== undefined)) {
+      const why = downgrades.get(index + 1);
+      kept.push(
+        why === undefined || finding.severity === "low"
+          ? finding
+          : { ...finding, severity: "low", body: `${finding.body}\n\n_Lowered from ${finding.severity} by the skeptic pass: ${why}_` },
+      );
+    } else dismissed.push({ finding, reason: dismissal.reason, explanation: dismissal.explanation });
   });
   return { kept, dismissed };
 }
@@ -205,7 +222,7 @@ export function renderFinding(id: string, finding: Finding): string {
 
 export const DISPUTE_HINT =
   "**To dispute a blocking finding**, reply on its thread with a line starting `dispute: <reason>` " +
-  "(a \"Do not flag\" clause, code the pull request does not change, a misread, or a duplicate). " +
+  "(a \"Do not flag\" clause, code the pull request does not change, a misread, a duplicate, or an unlikely trigger or small impact that the rulebook rates low). " +
   "The next review (a push or `/review`) rules on it once. Replies without the `dispute:` prefix are read as discussion only.";
 
 export interface RoundLimit {
@@ -250,11 +267,12 @@ export interface ReviewBodyInput {
   items: readonly LedgerItem[];
   /** New findings that could not be anchored to a diff line, with their item id. */
   generalFindings: ReadonlyArray<{ id: string; finding: Finding }>;
+  updates?: ReadonlyArray<{ id: string; finding: Finding }>;
   inlineCount: number;
   /** Findings the skeptic pass dismissed before posting. */
   dismissed?: ReadonlyArray<{ finding: Finding; reason: string }>;
   /** Verify-mode findings refused because they were low or outside the push's changes. */
-  rejectedCount?: number;
+  rejected?: readonly Finding[];
   /** Findings not posted because they repeat an item dropped on a dispute. */
   suppressedCount?: number;
   /** Set when this review reached the round limit. */
@@ -313,6 +331,10 @@ export function renderReviewBody(input: ReviewBodyInput): string {
   } else {
     lines.push("No findings.", "");
   }
+  if (input.updates?.length) {
+    lines.push("### Updates to earlier findings", "");
+    for (const { id, finding } of input.updates) lines.push(`- ${renderFinding(id, finding)}`, "");
+  }
   if (input.generalFindings.length > 0) {
     lines.push(input.inlineCount > 0 ? "### New findings not attached to a diff line" : "### New findings", "");
     for (const { id, finding } of input.generalFindings) {
@@ -324,9 +346,10 @@ export function renderReviewBody(input: ReviewBodyInput): string {
     }
   }
   const notes: string[] = [];
-  if ((input.rejectedCount ?? 0) > 0) {
+  if (input.rejected !== undefined && input.rejected.length > 0) {
     notes.push(
-      `${input.rejectedCount} new finding(s) were not added: a verify-only round accepts only high or medium problems in lines this push changed.`,
+      `${input.rejected.length} new finding(s) were not added: a verify-only round accepts only high or medium problems in lines this push changed. ` +
+        `Left out: ${input.rejected.map((finding) => sanitizeInline(finding.title)).join("; ")}.`,
     );
   }
   if ((input.suppressedCount ?? 0) > 0) {

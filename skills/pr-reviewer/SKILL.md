@@ -42,13 +42,16 @@ Finished reviewer threads are archived, not deleted.
 - A pull request gets one **full review** (on open, reopen, ready for review,
   `/review`, or `bb pr-reviewer review`). Its findings pass a skeptic step in
   the same thread (`submit_skeptic_pass`), which may drop a finding only as
-  "Do not flag", unchanged code, misread, or duplicate. The survivors get ids
+  "Do not flag", unchanged code, misread, or duplicate, and may downgrade one
+  with an unlikely trigger or a small impact to low. The survivors get ids
   `R1`, `R2`, … and are saved in the pull request's **ledger** with the
   reviewed commit.
 - Each later push gets a **verify-only round**: the ledger plus
   `git diff <reviewed-sha>..HEAD`. The reviewer marks open items fixed or still
   open and rules on disputes. A new finding survives only if it is high or
-  medium and on a line the push changed. If the reviewed commit is no longer in
+  medium, on a line the push changed, and still so after the skeptic pass. A
+  high or medium item also counts as fixed when its fix leaves only something
+  that would be low on its own. If the reviewed commit is no longer in
   the head's history (force-push, rebase), the push gets a full review.
 - On a pull request reviewed before the ledger existed, the first full review
   must carry the bot's open earlier findings into the ledger or explain each.

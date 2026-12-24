@@ -44,7 +44,7 @@ export interface ReviewRecord {
   sinceSha: string | null;
   /** Ledger items that had a dispute to rule on when the review started. */
   disputed: string[];
-  /** A full review's draft submission, waiting for the skeptic pass. */
+  /** A draft submission, waiting for the skeptic pass. */
   draft: string | null;
   /** This bot's open pre-ledger threads (`T3`) the first ledger review must account for. */
   earlier: string[];

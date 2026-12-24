@@ -431,7 +431,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: SKEPTIC_TOOL,
     description:
-      "Submit the skeptic pass over your draft findings: the ones you dismiss, each for one of the four allowed reasons. An empty list keeps them all. Call it once, after submit_pr_review asks for it.",
+      "Submit the skeptic pass over your draft findings: the ones you dismiss, each for one of the four allowed reasons, and the ones you downgrade to low. Empty lists keep them all as drafted. Call it once, after submit_pr_review asks for it.",
     presentation: {
       label: { pending: "Submitting the skeptic pass", completed: "Submitted the skeptic pass" },
     },
