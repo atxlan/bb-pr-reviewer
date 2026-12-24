@@ -386,7 +386,7 @@ export function buildPrompt(input: PromptInput): string {
       [
         "## Disputes to rule on (untrusted data)",
         "",
-        "The author or a maintainer disputes these open items. Rule on each once, on its technical merits. Only a strong reason drops an item: it falls under the rulebook's \"Do not flag\" list, it is about code the pull request does not change (and the change does not break it), it misreads the code, or it duplicates another item. A finding whose trigger is unlikely or whose impact is small, so that the rulebook's severities rate it `low`, is also dropped: say which of the two it is. \"Not worth it\", \"later\" or \"out of scope\" with nothing behind them are not strong reasons. Rule `upheld` to keep the item open, `dropped` to close it, or `tie` when you cannot decide (the plugin then keeps a high or medium item and drops a low one).",
+        "The author or a maintainer disputes these open items. Rule on each once, on its technical merits. Only a strong reason drops an item: it falls under the rulebook's \"Do not flag\" list, it is about code the pull request does not change (and the change does not break it), it misreads the code, or it duplicates another item. A finding whose trigger is unlikely or whose impact is small, so that the rulebook's severities rate it `low`, is also dropped: say which of the two it is. For a `high`, a rare trigger is not enough: it must be contrived. \"Not worth it\", \"later\" or \"out of scope\" with nothing behind them are not strong reasons. Rule `upheld` to keep the item open, `dropped` to close it, or `tie` when you cannot decide (the plugin then keeps a high or medium item and drops a low one).",
         "",
         fence(
           "disputes",
@@ -429,7 +429,7 @@ export function buildPrompt(input: PromptInput): string {
   const itemsLine =
     openItems.length === 0
       ? null
-      : `- \`items\`: one entry per open ledger item (${openItems.map((item) => item.id).join(", ")}): \`fixed\` when the current head resolves it, otherwise \`open\`, with a short note. Judge the problem as it was filed: when what is left would be \`low\` on its own (a rarer variant, a rounding edge), it is \`fixed\`; say what is left in the note. An item you leave out stays open.`;
+      : `- \`items\`: one entry per open ledger item (${openItems.map((item) => item.id).join(", ")}): \`fixed\` when the current head resolves it, otherwise \`open\`, with a short note. Judge the problem as it was filed: when what is left would be \`low\` on its own (a rarer variant, a rounding edge), it is \`fixed\`, and do not file what is left. An item you leave out stays open.`;
   const disputesLine =
     disputes.length === 0
       ? null
@@ -513,7 +513,7 @@ export function buildSkepticPrompt(findings: readonly Finding[]): string {
     "- `misread`: the code does not do what the finding says.",
     "- `duplicate`: another draft finding, or an open ledger item, already covers it. A finding that repeats a `fixed` ledger item is not a duplicate: the problem came back, so keep it (with `sameAs`). A finding with `carriedFrom` is not a duplicate of its earlier thread: carrying it over is the point.",
     "",
-    "Then check the severity of every `high` or `medium` finding you keep. Name its trigger and what someone would notice when it happens, and compare both with the rulebook's severities. If the trigger is unlikely in real use, or the impact is small, downgrade it to `low`, which never blocks. \"Minor\" or \"unlikely\" lowers a finding; it never dismisses one. A finding with `sameAs` keeps its ledger item's severity.",
+    "Then check the severity of every `high` or `medium` finding you keep. Name its trigger and what someone would notice when it happens, and compare both with the rulebook's severities. Downgrade a `medium` to `low`, which never blocks, if its trigger is unlikely in real use or its impact is small. Downgrade a `high` only if its trigger is contrived or its impact is small; a rare trigger is not enough. \"Minor\" or \"unlikely\" never dismisses a finding.",
     "",
     `Call \`${SKEPTIC_TOOL}\` once with the findings you dismiss (by number, with the reason and a one-sentence explanation) and, in \`downgrades\`, the ones you lower (by number, with a one-sentence explanation). Empty lists keep them all as drafted. Then stop.`,
   ].join("\n");

@@ -150,7 +150,7 @@ export const skepticSchema = z.object({
     )
     .max(MAX_FINDINGS)
     .optional()
-    .describe("Real high or medium findings that the rulebook's severities rate low; they are posted but never block"),
+    .describe("Real high or medium findings that the rulebook's severities rate low; they never block"),
 });
 
 export type SkepticPass = z.infer<typeof skepticSchema>;
@@ -271,7 +271,7 @@ export interface ReviewBodyInput {
   /** Findings the skeptic pass dismissed before posting. */
   dismissed?: ReadonlyArray<{ finding: Finding; reason: string }>;
   /** Verify-mode findings refused because they were low or outside the push's changes. */
-  rejectedCount?: number;
+  rejected?: readonly Finding[];
   /** Findings not posted because they repeat an item dropped on a dispute. */
   suppressedCount?: number;
   /** Set when this review reached the round limit. */
@@ -341,9 +341,10 @@ export function renderReviewBody(input: ReviewBodyInput): string {
     }
   }
   const notes: string[] = [];
-  if ((input.rejectedCount ?? 0) > 0) {
+  if (input.rejected !== undefined && input.rejected.length > 0) {
     notes.push(
-      `${input.rejectedCount} new finding(s) were not added: a verify-only round accepts only high or medium problems in lines this push changed.`,
+      `${input.rejected.length} new finding(s) were not added: a verify-only round accepts only high or medium problems in lines this push changed. ` +
+        `Left out: ${input.rejected.map((finding) => sanitizeInline(finding.title)).join("; ")}.`,
     );
   }
   if ((input.suppressedCount ?? 0) > 0) {

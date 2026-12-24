@@ -817,7 +817,7 @@ export class ReviewService {
           generalFindings,
           inlineCount,
           dismissed,
-          rejectedCount: applied.rejected.length,
+          rejected: applied.rejected,
           suppressedCount: applied.suppressed.length,
           ...(roundLimit === undefined ? {} : { roundLimit }),
         });

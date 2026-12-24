@@ -759,6 +759,14 @@ describe("ReviewService", () => {
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.title)).toEqual(["Guard"]);
     });
 
+    it("posts a downgraded finding of a full review with the reason, and approves", async () => {
+      await push();
+      await t.service.submit("thr_1", medium());
+      await t.service.submitSkeptic("thr_1", { dismissals: [], downgrades: [{ finding: 1, explanation: "Contrived input." }] });
+      expect(t.reviews[0]!.event).toBe("APPROVE");
+      expect(t.reviews[0]!.comments).toEqual([expect.objectContaining({ body: expect.stringContaining("Contrived input.") })]);
+    });
+
     it("runs the skeptic pass in a verify round, where a downgraded finding does not block", async () => {
       await push();
       await t.finish("thr_1", pass);
@@ -767,6 +775,7 @@ describe("ReviewService", () => {
       expect(t.reviews).toHaveLength(1);
       await t.service.submitSkeptic("thr_2", { dismissals: [], downgrades: [{ finding: 1, explanation: "Contrived input." }] });
       expect(t.reviews[1]!.event).toBe("APPROVE");
+      expect(t.reviews[1]!.body).toContain("Left out: Off by one.");
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.severity)).toEqual(["low", "low"]);
     });
 

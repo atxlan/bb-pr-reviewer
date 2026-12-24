@@ -149,6 +149,18 @@ describe("verdict", () => {
     expect(dismissed).toEqual([expect.objectContaining({ reason: "unchanged-code" })]);
   });
 
+  it("does not reopen a fixed medium for a low leftover, but does for a medium regression", () => {
+    const ledger = { reviewedSha: "a", nextId: 2, items: [item("medium", "fixed")] };
+    const repeat = (severity: "medium" | "low") =>
+      submission({ findings: [{ severity, rule: "x", title: "Again", body: "b", sameAs: "R1" }] });
+    for (const mode of ["full", "verify"] as const) {
+      const apply = (severity: "medium" | "low") =>
+        applyReview({ ledger, mode, headSha: "b", submission: repeat(severity), disputed: [], pushLines: null }).ledger.items;
+      expect(apply("low").map(({ id, status }) => [id, status])).toEqual([["R1", "fixed"]]);
+      expect(apply("medium").map(({ id, status }) => [id, status])).toEqual([["R1", "open"]]);
+    }
+  });
+
   it("lets the skeptic lower a finding to low, saying why, but not raise or drop it that way", () => {
     const findings = submission({
       findings: [
@@ -798,7 +810,7 @@ describe("prompt", () => {
     expect(prompt).not.toContain("`items`:");
     const skeptic = buildSkepticPrompt([{ severity: "low", rule: "A / b", title: "T", body: "B", path: "x.cs", line: 2 }]);
     expect(skeptic).toContain("F1 [low] x.cs:2 `A / b` T");
-    expect(skeptic).toContain("it never dismisses one");
+    expect(skeptic).toContain("never dismisses a finding");
     expect(skeptic).toContain("`downgrades`");
   });
 
