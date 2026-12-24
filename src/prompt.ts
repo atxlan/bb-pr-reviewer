@@ -429,7 +429,7 @@ export function buildPrompt(input: PromptInput): string {
   const itemsLine =
     openItems.length === 0
       ? null
-      : `- \`items\`: one entry per open ledger item (${openItems.map((item) => item.id).join(", ")}): \`fixed\` when the current head resolves it, otherwise \`open\`, with a short note. Judge the problem as it was filed: when what is left would be \`low\` on its own (a rarer variant, a rounding edge), it is \`fixed\`, and do not file what is left. An item you leave out stays open.`;
+      : `- \`items\`: one entry per open ledger item (${openItems.map((item) => item.id).join(", ")}): \`fixed\` when the current head resolves it, otherwise \`open\`, with a short note. A \`high\` or \`medium\` item is also \`fixed\` when its fix leaves only something that would be \`low\` on its own (a rarer variant, a rounding edge); do not file what is left. A \`low\` item stays \`open\` until it is fixed. An item you leave out stays open.`;
   const disputesLine =
     disputes.length === 0
       ? null
