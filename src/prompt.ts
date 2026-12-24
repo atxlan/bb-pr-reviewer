@@ -357,7 +357,7 @@ export function buildPrompt(input: PromptInput): string {
         "Every finding this reviewer has raised on this pull request, with its id and status. To repeat an item, set `sameAs` to its id instead of filing it as new.",
         "",
         "- `disputed-dropped` items are closed for good: never raise one again, in any wording.",
-        "- A `fixed` item that the code now reintroduces is a regression: submit it as a finding with `sameAs` set to its id and its severity, so the ledger reopens it. Do not leave a regression out because the item was fixed before.",
+        "- A `fixed` item that the code now reintroduces is a regression: submit it as a finding with `sameAs` set to its id and rate its severity by the current impact and trigger, so the ledger reopens it. Do not leave a regression out because the item was fixed before.",
         "",
         fence("ledger", nonce, ledger.map(renderLedgerItem).join("\n\n")),
       ].join("\n"),

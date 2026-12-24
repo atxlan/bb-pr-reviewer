@@ -779,6 +779,24 @@ describe("ReviewService", () => {
       expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items.map((item) => item.severity)).toEqual(["low", "low"]);
     });
 
+    it.each(["kept", "duplicate"])("blocks when a fixed downgrade returns as medium (%s)", async (outcome) => {
+      await push();
+      await t.service.submit("thr_1", medium());
+      await t.service.submitSkeptic("thr_1", { dismissals: [], downgrades: [{ finding: 1, explanation: "Rare input." }] });
+      await pushAt(SHA2);
+      await t.finish("thr_2", verifyResult({ items: [{ id: "R1", status: "fixed", note: "" }] }));
+      await pushAt(SHA3);
+      const repeat = medium({ sameAs: "R1", body: "Now skips the last item on every request." });
+      await t.service.submit("thr_3", verifyResult({ findings: repeat.findings }));
+      await t.service.submitSkeptic("thr_3", {
+        dismissals: outcome === "duplicate" ? [{ finding: 1, reason: "duplicate", explanation: "Same as R1." }] : [],
+      });
+      expect(t.reviews[2]!.event).toBe("REQUEST_CHANGES");
+      expect(t.store.ledger({ repo: "o/r", pr: 7 })!.items).toEqual([
+        expect.objectContaining({ id: "R1", status: "open", severity: "medium", body: repeat.findings[0]!.body }),
+      ]);
+    });
+
     it("reopens a fixed item even when the skeptic dismisses its repeat as a duplicate", async () => {
       await push();
       await t.finish("thr_1", medium());

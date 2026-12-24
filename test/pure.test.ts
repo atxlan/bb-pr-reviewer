@@ -311,6 +311,19 @@ describe("ledger", () => {
     expect(result.raised).toEqual([]);
   });
 
+  it("keeps a blocking regression even if a low duplicate reopens the item first", () => {
+    const result = applyReview({
+      ledger: ledger([{ id: "R1", status: "fixed", severity: "low" }]),
+      mode: "verify",
+      headSha: "h".repeat(40),
+      submission: { summary: "x", findings: [finding({ sameAs: "R1", severity: "high" })] },
+      disputed: [],
+      pushLines: null,
+      duplicates: [finding({ sameAs: "R1", severity: "low" })],
+    });
+    expect(result.changed).toEqual([expect.objectContaining({ id: "R1", status: "open", severity: "high" })]);
+  });
+
   it("reopens a fixed item from a dismissed duplicate, but never adds one", () => {
     const result = applyReview({
       ledger: ledger([{ id: "R1", status: "fixed" }, { id: "R2" }]),

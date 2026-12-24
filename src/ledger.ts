@@ -263,12 +263,19 @@ export function applyReview(input: ApplyInput): ApplyResult {
   const matchFor = (finding: Finding) =>
     (finding.sameAs === undefined ? undefined : byId.get(finding.sameAs)) ??
     items.find((item) => sameFinding(item, finding));
+  // Snapshot before processing repeats so a low duplicate cannot mask a later blocking regression.
+  const fixed = new Set(items.filter((item) => item.status === "fixed"));
+  const reopen = (item: LedgerItem, finding: Finding) => {
+    item.status = "open";
+    if (item.severity === "low" && finding.severity !== "low") {
+      item.severity = finding.severity;
+      item.body = finding.body;
+    }
+    changed.add(item);
+  };
   for (const finding of input.duplicates ?? []) {
     const same = matchFor(finding);
-    if (same?.status === "fixed" && !isLeftover(same, finding)) {
-      same.status = "open";
-      changed.add(same);
-    }
+    if (same && fixed.has(same) && !isLeftover(same, finding)) reopen(same, finding);
   }
 
   const raised: ApplyResult["raised"] = [];
@@ -278,7 +285,7 @@ export function applyReview(input: ApplyInput): ApplyResult {
     const same = matchFor(finding);
     // A regression of a fixed item only reopens it, so it cannot widen the review: it skips the
     // line filter (a regression is often a deleted guard, which adds no line).
-    const reopens = same?.status === "fixed" && !isLeftover(same, finding);
+    const reopens = same !== undefined && fixed.has(same) && !isLeftover(same, finding);
     if (input.mode === "verify" && !reopens) {
       // Only the fix itself breaking something may add to a frozen list.
       if (finding.severity === "low" || input.pushLines === null || !inLines(finding, input.pushLines)) {
@@ -290,8 +297,7 @@ export function applyReview(input: ApplyInput): ApplyResult {
       if (same.status === "disputed-dropped") {
         suppressed.push(finding);
       } else if (reopens) {
-        same.status = "open";
-        changed.add(same);
+        reopen(same, finding);
       }
       continue;
     }
