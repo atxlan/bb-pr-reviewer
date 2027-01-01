@@ -40,7 +40,8 @@ function run(
       {
         cwd,
         timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
+        // shortcut: diffs over 256 MB fail; stream them if that happens. Unity meshes alone reach 30 MB.
+        maxBuffer: 256 * 1024 * 1024,
         env: {
           ...process.env,
           GIT_TERMINAL_PROMPT: "0",
